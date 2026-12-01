@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import List, Dict, Any, Union
 from pydantic import BaseModel
 import json
+import re
 from urllib.parse import unquote
 from typing import Dict, Optional, List
 
@@ -677,6 +678,78 @@ def get_app_notices(response: Response):
     with open(notices_path, "r", encoding="utf-8") as f:
         notices = json.load(f)
     return sorted(notices, key=lambda x: x["id"], reverse=True)
+
+# ===============================================================================
+# 사용 통계 (GA4 Measurement Protocol 프록시)
+# 확장 프로그램이 보낸 이벤트를 검증한 뒤 GA4로 전달한다.
+# api_secret은 서버 환경변수에만 두고 클라이언트에 노출하지 않는다.
+# ===============================================================================
+
+GA_MEASUREMENT_ID = os.getenv('GA_MEASUREMENT_ID')
+GA_API_SECRET = os.getenv('GA_API_SECRET')
+GA_ENDPOINT = 'https://www.google-analytics.com/mp/collect'
+
+# 허용된 이벤트 이름 (여기 없는 이벤트는 버린다)
+TRACK_EVENT_NAMES = {
+    'newtab_open', 'subpage_view', 'campus_select_first', 'campus_change',
+    'bg_change', 'bookmark_click', 'bookmark_add', 'bookmark_remove', 'bookmark_pin',
+    'bookmark_count_change', 'notice_click', 'library_click', 'random_menu',
+    'timetable_search', 'course_add', 'course_remove', 'syllabus_open',
+    'feedback_submit', 'dev_intro_open', 'dev_notice_open', 'meal_open', 'setting_open',
+    'timetable_search_open',
+}
+TRACK_PARAM_KEY_RE = re.compile(r'^[a-z][a-z0-9_]{0,39}$')
+TRACK_CLIENT_ID_RE = re.compile(r'^[A-Za-z0-9.-]{8,64}$')
+
+class TrackEvent(BaseModel):
+    name: str
+    params: Dict[str, Union[str, int, float, bool]] = {}
+
+class TrackRequest(BaseModel):
+    client_id: str
+    session_id: Optional[int] = None
+    events: List[TrackEvent]
+
+def _clean_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    cleaned = {}
+    for key, value in list(params.items())[:10]:
+        if not TRACK_PARAM_KEY_RE.match(key):
+            continue
+        if isinstance(value, str):
+            value = value[:100]
+        cleaned[key] = value
+    return cleaned
+
+@app.post("/api/track", status_code=204)
+def track(body: TrackRequest):
+    """확장 프로그램 사용 이벤트를 GA4로 전달한다. 실패해도 클라이언트에는 항상 204."""
+    if not TRACK_CLIENT_ID_RE.match(body.client_id):
+        raise HTTPException(status_code=400, detail="invalid client_id")
+
+    events = []
+    for ev in body.events[:25]:
+        if ev.name not in TRACK_EVENT_NAMES:
+            continue
+        params = _clean_params(ev.params)
+        # GA4가 활성 사용자·세션으로 집계하려면 두 값이 필요하다
+        params.setdefault('engagement_time_msec', 100)
+        if body.session_id is not None:
+            params['session_id'] = body.session_id
+        events.append({'name': ev.name, 'params': params})
+
+    if not events or not GA_MEASUREMENT_ID or not GA_API_SECRET:
+        return Response(status_code=204)
+
+    try:
+        requests.post(
+            GA_ENDPOINT,
+            params={'measurement_id': GA_MEASUREMENT_ID, 'api_secret': GA_API_SECRET},
+            json={'client_id': body.client_id, 'events': events},
+            timeout=3,
+        )
+    except requests.RequestException:
+        pass
+    return Response(status_code=204)
 
 @app.get("/")
 def root():
