@@ -754,7 +754,7 @@ def track(body: TrackRequest):
 
 # ===============================================================================
 # 일일 사용 통계 리포트 (Vercel Cron → Slack)
-# vercel.json의 crons가 매일 00:00 UTC(09:00 KST)에 호출한다.
+# vercel.json의 crons가 매일 14:00 UTC(23:00 KST)에 호출한다.
 # Vercel은 Authorization: Bearer $CRON_SECRET 헤더를 붙여 보내므로 이것으로만 허용한다.
 # ===============================================================================
 
