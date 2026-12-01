@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*- 
 import os
 from dotenv import load_dotenv
-from fastapi import FastAPI, Response, Query, HTTPException
+from fastapi import FastAPI, Response, Query, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 import calendar
 import requests
@@ -11,6 +11,7 @@ from typing import List, Dict, Any, Union
 from pydantic import BaseModel
 import json
 import re
+import daily_report
 from urllib.parse import unquote
 from typing import Dict, Optional, List
 
@@ -750,6 +751,24 @@ def track(body: TrackRequest):
     except requests.RequestException:
         pass
     return Response(status_code=204)
+
+# ===============================================================================
+# 일일 사용 통계 리포트 (Vercel Cron → Slack)
+# vercel.json의 crons가 매일 00:00 UTC(09:00 KST)에 호출한다.
+# Vercel은 Authorization: Bearer $CRON_SECRET 헤더를 붙여 보내므로 이것으로만 허용한다.
+# ===============================================================================
+
+@app.get("/api/cron/daily-report")
+def cron_daily_report(authorization: Optional[str] = Header(default=None)):
+    secret = os.getenv("CRON_SECRET")
+    if not secret or authorization != f"Bearer {secret}":
+        raise HTTPException(status_code=401, detail="unauthorized")
+    try:
+        return daily_report.run()
+    except daily_report.ReportConfigError as e:
+        raise HTTPException(status_code=500, detail=f"설정 누락: {e}")
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"외부 API 오류: {type(e).__name__}")
 
 @app.get("/")
 def root():
