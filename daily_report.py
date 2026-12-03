@@ -14,7 +14,6 @@ Vercel Cron(매일 14:00 UTC = 23:00 KST)이 /api/cron/daily-report 를 호출�
 
 import json
 import os
-import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
@@ -56,7 +55,6 @@ FEATURE_LABELS: Dict[str, str] = {
 # 특이사항으로 잡을 최소 사용자 수 (작은 숫자의 큰 변동률은 무시)
 ANOMALY_MIN_USERS = 10
 WEEKDAYS = "월화수목금토일"
-SPARK = "▁▂▃▄▅▆▇█"
 
 
 class ReportConfigError(Exception):
@@ -224,38 +222,25 @@ def _days_in(rng) -> int:
     return (e - s).days + 1
 
 
-def _pct(n: int, base: int) -> str:
-    return f"{n / base * 100:.0f}%" if base else "–"
+def _bar(ratio: float, width: int = 10, fill: str = "🟩", empty: str = "⬜") -> str:
+    n = round(max(0.0, min(ratio, 1.0)) * width)
+    if ratio > 0 and n == 0:
+        n = 1  # 0%가 아니면 최소 한 칸은 보이게
+    return fill * n + empty * (width - n)
 
 
-def _sparkline(values: List[int]) -> str:
-    if not values:
+def _change(cur: int, base: int) -> str:
+    if not base:
         return ""
-    # 최솟값~최댓값 사이로 늘려야 작은 변화도 눈에 보인다
-    lo, hi = min(values), max(values)
-    span = (hi - lo) or 1
-    return "".join(SPARK[round((v - lo) / span * (len(SPARK) - 1))] for v in values)
-
-
-def _display_width(text: str) -> int:
-    """고정폭 글꼴에서 한글 등 전각 문자는 2칸을 차지한다."""
-    return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in text)
-
-
-def _table(header: List[str], rows: List[tuple], width: int = 7) -> str:
-    """숫자 칸은 오른쪽 정렬, 한글 이름은 맨 뒤에 붙여 고정폭 정렬을 유지한다."""
-    lines = ["".join(" " * (width - _display_width(h)) + h for h in header)]
-    for cells, label in rows:
-        lines.append("".join(str(c).rjust(width) for c in cells) + "   " + label)
-    return "```" + "\n".join(lines) + "```"
+    diff = (cur - base) / base * 100
+    arrow = "📈" if diff > 0 else "📉" if diff < 0 else "➖"
+    return f"{arrow} {diff:+.0f}%"
 
 
 def build_message(d: dict) -> dict:
     date = d["date"]
-    title = f"📊 종강시계 리포트 — {date.month}/{date.day} ({WEEKDAYS[date.weekday()]}) 23시 기준"
+    title = f"📊 종강시계 리포트 · {date.month}/{date.day} ({WEEKDAYS[date.weekday()]})"
     users, newtabs, installs = d["users"], d["newtabs"], d["installs"]
-    keys = [k for k, _ in PERIODS]
-    heads = [h for _, h in PERIODS]
 
     if users["all"] == 0:
         return {"text": title, "blocks": [
@@ -264,67 +249,78 @@ def build_message(d: dict) -> dict:
                 "text": "아직 수집된 데이터가 없어요. (사용자 업데이트 전이거나 GA 집계 지연일 수 있어요)"}},
         ]}
 
-    # 일평균 활성 사용자 (기간 내 일별 활성 사용자의 평균)
-    def daily_avg(key):
-        s, e = d["ranges"][key]
-        vals = [v for day, v in d["daily"].items() if s.replace("-", "") <= day <= e.replace("-", "")]
+    def day_users(day: datetime) -> int:
+        return d["daily"].get(day.strftime("%Y%m%d"), 0)
+
+    def daily_avg(key: str) -> int:
+        s, e = (x.replace("-", "") for x in d["ranges"][key])
         n = _days_in(d["ranges"][key])
-        return round(sum(vals) / n) if key != "all" and n else None
+        return round(sum(v for k, v in d["daily"].items() if s <= k <= e) / n) if n else 0
 
-    avg = {k: daily_avg(k) for k in ("d7", "d30")}
-    summary_rows = [
-        ([f"{users[k]:,}" for k in keys], "이용자 (기간 내 고유)"),
-        (["–", f"{avg['d7']:,}", f"{avg['d30']:,}", "–"], "일평균 이용자"),
-        ([f"{installs[k]:,}" for k in keys], "신규 설치"),
-        ([f"{newtabs[k]:,}" for k in keys], "새 탭 열기"),
-        ([f"{newtabs[k] / users[k]:.1f}" if users[k] else "–" for k in keys], "이용자당 새 탭"),
+    yesterday = day_users(date - timedelta(days=1))
+    headline = f"오늘 *{users['today']:,}명*이 종강시계를 열었어요"
+    if yesterday:
+        headline += f"  (어제 {yesterday:,}명 → {_change(users['today'], yesterday)})"
+
+    per_user = newtabs["today"] / users["today"] if users["today"] else 0
+    overview = {"type": "section", "fields": [
+        {"type": "mrkdwn", "text": f"*👥 최근 7일 이용자*\n{users['d7']:,}명 · 하루 평균 {daily_avg('d7'):,}명"},
+        {"type": "mrkdwn", "text": f"*🗓 최근 30일 이용자*\n{users['d30']:,}명 · 하루 평균 {daily_avg('d30'):,}명"},
+        {"type": "mrkdwn", "text": f"*🆕 신규 설치*\n오늘 {installs['today']:,}명 · 7일 {installs['d7']:,}명"},
+        {"type": "mrkdwn", "text": f"*🗂 새 탭 열기*\n오늘 {newtabs['today']:,}회 · 1인당 {per_user:.1f}회"},
+        {"type": "mrkdwn", "text": f"*📦 전체 누적* ({int(TRACKING_START[5:7])}/{int(TRACKING_START[8:])}부터)\n{users['all']:,}명 · 새 탭 {newtabs['all']:,}회"},
+    ]}
+
+    # 최근 7일 일별 이용자 — 가장 많은 날을 10칸으로
+    days = [date - timedelta(days=i) for i in range(6, -1, -1)]
+    days = [x for x in days if _ymd(x) >= TRACKING_START]
+    peak = max((day_users(x) for x in days), default=0) or 1
+    trend_lines = [
+        f"`{x.month:>2}/{x.day:<2} {WEEKDAYS[x.weekday()]}`  {_bar(day_users(x) / peak, fill='🟦')}  {day_users(x):,}명"
+        for x in days
     ]
-    summary = "*👥 이용 현황*\n" + _table(heads, summary_rows)
+    trend = "*📈 최근 7일 일별 이용자*\n" + "\n".join(trend_lines)
 
-    # 최근 7일 추이
-    last7 = []
-    for i in range(6, -1, -1):
-        day = date - timedelta(days=i)
-        if _ymd(day) < TRACKING_START:
-            continue
-        last7.append((day, d["daily"].get(day.strftime("%Y%m%d"), 0)))
-    trend = (
-        "*📈 최근 7일 일별 이용자*  "
-        + f"`{_sparkline([v for _, v in last7])}`\n"
-        + "  ".join(f"{day.month}/{day.day} {v:,}" for day, v in last7)
-    )
-
-    # 기능 사용률 (기간 이용자 대비) — 30일 사용률 순
-    feature_rows = []
+    # 기능 사용률 — 최근 7일 이용자 중 한 번이라도 쓴 비율
+    feats = []
     for ev, label in FEATURE_LABELS.items():
         eu = d["event_users"].get(ev, {})
-        if not any(eu.get(k) for k in keys):
-            continue
-        feature_rows.append(([_pct(eu.get(k, 0), users[k]) for k in keys], label, eu.get("d30", 0) / (users["d30"] or 1)))
-    feature_rows.sort(key=lambda x: x[2], reverse=True)
-    if feature_rows:
-        features = "*🔥 기능 사용률* (각 기간 이용자 중 사용한 비율)\n" + _table(
-            heads, [(cells, label) for cells, label, _ in feature_rows]
-        )
+        if eu.get("d7"):
+            feats.append((label, eu.get("d7", 0) / (users["d7"] or 1), eu.get("today", 0) / (users["today"] or 1)))
+    feats.sort(key=lambda x: x[1], reverse=True)
+    top, rest = feats[:6], feats[6:]
+    if top:
+        top_rate = top[0][1] or 1  # 1등 기능을 꽉 찬 막대로 — 기능끼리 비교가 잘 보이게
+        feature_lines = [
+            f"{_bar(r7 / top_rate)}  *{r7 * 100:.0f}%*  {label}  _오늘 {rt * 100:.0f}%_" for label, r7, rt in top
+        ]
+        features = "*🔥 많이 쓰는 기능*  (최근 7일 이용자 중 사용한 비율)\n" + "\n".join(feature_lines)
+        if rest:
+            features += "\n_그 외: " + ", ".join(f"{label} {r7 * 100:.0f}%" for label, r7, _ in rest) + "_"
     else:
-        features = "*🔥 기능 사용률*\n기능 사용 기록이 아직 없어요."
+        features = "*🔥 많이 쓰는 기능*\n아직 기능 사용 기록이 없어요."
 
     blocks = [
         {"type": "header", "text": {"type": "plain_text", "text": title}},
-        {"type": "section", "text": {"type": "mrkdwn", "text": summary}},
+        {"type": "section", "text": {"type": "mrkdwn", "text": headline}},
+        overview,
+        {"type": "divider"},
         {"type": "section", "text": {"type": "mrkdwn", "text": trend}},
         {"type": "divider"},
         {"type": "section", "text": {"type": "mrkdwn", "text": features}},
     ]
 
-    extras = []
+    extra_fields = []
     if d["campus"]:
         total = sum(n for _, n in d["campus"]) or 1
         names = {"SEOUL": "서울", "GLOBAL": "글로벌"}
-        extras.append("🏫 *캠퍼스 (30일)* " + " · ".join(
-            f"{names.get(k, k)} {n / total * 100:.0f}%" for k, n in d["campus"]))
+        extra_fields.append({"type": "mrkdwn", "text": "*🏫 캠퍼스* (30일)\n" + "\n".join(
+            f"{names.get(k, k)} {n / total * 100:.0f}%" for k, n in d["campus"])})
     if d["links"]:
-        extras.append("🔗 *인기 바로가기 (7일)* " + " > ".join(f"{name}({n})" for name, n in d["links"]))
+        extra_fields.append({"type": "mrkdwn", "text": "*🔗 인기 바로가기* (7일)\n" + "\n".join(
+            f"{i}. {name}  ({n}명)" for i, (name, n) in enumerate(d["links"][:3], 1))})
+    if extra_fields:
+        blocks += [{"type": "divider"}, {"type": "section", "fields": extra_fields}]
 
     anomalies = []
     for ev, label in {"newtab_open": "이용자", **FEATURE_LABELS}.items():
@@ -334,16 +330,14 @@ def build_message(d: dict) -> dict:
             continue
         change = (cur - base) / base
         if change >= 1.0 or change <= -0.5:
-            anomalies.append(f"{label} {change * 100:+.0f}%")
+            anomalies.append(f"{label} {_change(cur, base)}")
     if anomalies:
-        extras.append("📌 *지난주 같은 요일 대비 큰 변화* " + ", ".join(anomalies))
+        blocks.append({"type": "section", "text": {"type": "mrkdwn",
+            "text": "📌 *지난주 같은 요일보다 크게 달라진 것*\n" + " · ".join(anomalies)}})
 
-    if extras:
-        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(extras)}})
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn",
-        "text": f"전체 = {TRACKING_START} 통계 시작 이후 · GA 집계 지연으로 '오늘'은 실제보다 조금 적을 수 있어요"}]})
-
-    return {"text": title, "blocks": blocks}
+        "text": "23시 기준 · GA 집계 지연으로 '오늘' 숫자는 실제보다 조금 적을 수 있어요"}]})
+    return {"text": f"{title} — 오늘 {users['today']:,}명", "blocks": blocks}
 
 
 def send_to_slack(message: dict) -> None:
