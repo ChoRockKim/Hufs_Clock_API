@@ -12,10 +12,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 import requests
 from fastapi import HTTPException, Response
+from fastapi.testclient import TestClient
 
 import daily_report
 import index
@@ -64,6 +66,7 @@ class FakeNetwork:
         self.routes = {}
         self.calls = []
         self.params = {}
+        self.requests = []
         self.before_answer = lambda: None
         self._lock = threading.Lock()
 
@@ -71,9 +74,18 @@ class FakeNetwork:
         with self._lock:
             self.calls.append(url)
             self.params[url.rsplit('/', 1)[-1]] = kwargs.get("params")
+            self.requests.append({
+                "url": url,
+                "params": kwargs.get("params"),
+                "data": kwargs.get("data"),
+                "headers": kwargs.get("headers"),
+                "timeout": kwargs.get("timeout"),
+            })
         self.before_answer()
         for part, result in self.routes.items():
             if part in url:
+                if callable(result):
+                    result = result(url, **kwargs)
                 if isinstance(result, Exception):
                     raise result
                 return fake_response(result) if isinstance(result, str) else result
@@ -498,3 +510,697 @@ def test_cron_rejects_wrong_secret(monkeypatch):
     with pytest.raises(HTTPException) as caught:
         index.cron_daily_report("Bearer wrong")
     assert caught.value.status_code == 401
+
+
+# ===============================================================================
+# /api/timetable/depts, /api/timetable (스토리 A1~A5)
+# ===============================================================================
+
+TIMETABLE_DEPTS_CACHE_DAY = "public, max-age=0, s-maxage=86400, stale-while-revalidate=86400"
+TIMETABLE_DEPTS_CACHE_HOUR = "public, max-age=0, s-maxage=3600, stale-while-revalidate=3600"
+TIMETABLE_DEPTS_ERROR_DETAIL = "학교 서버에서 학과 목록을 가져오지 못했습니다."
+TIMETABLE_WIS_EXPECTED_HEADERS = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Referer": "https://wis.hufs.ac.kr/hufs",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+}
+DEPT_MNAME_BY_GROUP = {
+    "major": "process3_1a",
+    "liberal": "process4_1a",
+    "basic": "process4_1b",
+}
+
+
+def wis_encoded(payload):
+    """학교 WIS 서버처럼 JSON 문자열을 URL 인코딩한다."""
+    return quote(json.dumps(payload, ensure_ascii=False))
+
+
+def default_dept_responses():
+    """세 목록 모두 실제 항목을 포함한 정상 WIS 응답."""
+    return {
+        "process3_1a": wis_encoded({
+            "dataCount": 2,
+            "data": [
+                {"hakkwaName1": "영어학과", "hakkwaCode1": "A4AB2"},
+                {"hakkwaName1": "컴퓨터공학부", "hakkwaCode1": "A4CE1"},
+            ],
+        }),
+        "process4_1a": wis_encoded({
+            "dataCount": 2,
+            "data": [
+                {"fieldName2": "전체", "fieldCode2": "3%"},
+                {"fieldName2": "인문과학", "fieldCode2": "31"},
+            ],
+        }),
+        "process4_1b": wis_encoded({
+            "dataCount": 2,
+            "data": [
+                {"fieldName2": "전체", "fieldCode2": "7%"},
+                {"fieldName2": "기초교양", "fieldCode2": "71"},
+            ],
+        }),
+    }
+
+
+def route_wis_depts(net, overrides=None):
+    """wis.hufs.ac.kr/hufs 요청을 mName별로 가짜 응답에 연결한다."""
+    responses = default_dept_responses()
+    if overrides:
+        responses.update(overrides)
+
+    def handler(url, **kwargs):
+        m_name = (kwargs.get("data") or {}).get("mName")
+        if m_name not in responses:
+            pytest.fail(f"예상하지 못한 mName: {m_name}")
+        return responses[m_name]
+
+    net.routes["wis.hufs.ac.kr/hufs"] = handler
+    return net
+
+
+@pytest.fixture
+def client():
+    return TestClient(index.app)
+
+
+# -------------------------------------------------------------------------------
+# A1. 2027년 1학기 서울 목록 정상 조회, 파라미터 3벌, 동시 요청, dict 단건 정규화
+# -------------------------------------------------------------------------------
+
+def test_a1_timetable_depts_seoul_success_and_params(client, net, set_now):
+    # When: 2027년 1학기 서울 목록을 요청한다.
+    # Then: major, liberal, basic이 이름과 코드("전체"의 3%/7%, 순서 유지)로 오고 하루 캐시된다.
+    #       학교로 보낸 파라미터 3벌, 헤더, timeout, 동시 요청도 확인한다.
+    # How: 시각을 2026-12-30 KST로 고정하고 Barrier(3)로 3개 동시 요청을 강제한 뒤
+    #      실제 HTTP GET 경로로 응답 상태·헤더·본문과 나간 요청 3벌을 검증한다.
+    set_now(NOON)
+    route_wis_depts(net)
+    net.before_answer = threading.Barrier(3, timeout=5).wait
+
+    res = client.get("/api/timetable/depts", params={"year": 2027, "semester": 1, "campus": "H1"})
+
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == TIMETABLE_DEPTS_CACHE_DAY
+    assert res.json() == {
+        "major": [
+            {"name": "영어학과", "code": "A4AB2"},
+            {"name": "컴퓨터공학부", "code": "A4CE1"},
+        ],
+        "liberal": [
+            {"name": "전체", "code": "3%"},
+            {"name": "인문과학", "code": "31"},
+        ],
+        "basic": [
+            {"name": "전체", "code": "7%"},
+            {"name": "기초교양", "code": "71"},
+        ],
+    }
+
+    assert len(net.requests) == 3
+    sent_by_mname = {req["data"]["mName"]: req for req in net.requests}
+    assert set(sent_by_mname) == {"process3_1a", "process4_1a", "process4_1b"}
+    assert sent_by_mname["process3_1a"]["data"] == {
+        "mName": "process3_1a",
+        "cName": "hufs.stu1.STU1_C008",
+        "org_sect": "A",
+        "ledg_year": "2027",
+        "ledg_sessn": "1",
+        "campus": "H1",
+    }
+    assert sent_by_mname["process4_1a"]["data"] == {
+        "mName": "process4_1a",
+        "cName": "hufs.stu1.STU1_C008",
+        "ledg_year": "2027",
+        "ledg_sessn": "1",
+        "campus": "H1",
+    }
+    assert sent_by_mname["process4_1b"]["data"] == {
+        "mName": "process4_1b",
+        "cName": "hufs.stu1.STU1_C008",
+        "ledg_year": "2027",
+        "ledg_sessn": "1",
+        "campus": "H1",
+    }
+    for req in net.requests:
+        assert req["url"] == "https://wis.hufs.ac.kr/hufs"
+        assert req["headers"] == TIMETABLE_WIS_EXPECTED_HEADERS
+        assert req["timeout"] == 10
+
+
+def test_a1_timetable_depts_single_dict_data_normalized(client, net, set_now):
+    # When: 1건인 목록의 data가 리스트가 아니라 dict 하나로 온다.
+    # Then: 1개 항목의 리스트로 정규화되어 200을 돌려주고, 실제 항목이 있으므로 하루 캐시된다.
+    # How: liberal 응답의 data를 dict 하나로 설정하고 GET /api/timetable/depts를 호출한다.
+    set_now(NOON)
+    route_wis_depts(net, {
+        "process4_1a": wis_encoded({
+            "dataCount": 1,
+            "data": {"fieldName2": "미네르바교양", "fieldCode2": "31"},
+        }),
+    })
+
+    res = client.get("/api/timetable/depts", params={"year": 2027, "semester": 1, "campus": "H1"})
+
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == TIMETABLE_DEPTS_CACHE_DAY
+    assert res.json()["liberal"] == [{"name": "미네르바교양", "code": "31"}]
+
+
+def test_a1_timetable_depts_all_allowed_combinations(client, net, set_now):
+    # When: 허용된 연도(2024~2027) × 네 학기(1~4) × 두 캠퍼스(H1, H2) 조합 32건을 모두 요청한다.
+    # Then: 32건 모두 200이고, 학교로 나간 요청 3벌에 해당 year·semester·campus 값이 그대로 담긴다.
+    # How: 시각을 2026-12-30 KST로 고정하고 32개 조합을 순회하며 GET /api/timetable/depts를 호출해
+    #      응답 상태 코드와 각 요청의 ledg_year, ledg_sessn, campus를 검증한다.
+    set_now(NOON)
+    route_wis_depts(net)
+
+    for year in ("2024", "2025", "2026", "2027"):
+        for semester in ("1", "2", "3", "4"):
+            for campus in ("H1", "H2"):
+                net.requests.clear()
+                res = client.get(
+                    "/api/timetable/depts",
+                    params={"year": year, "semester": semester, "campus": campus},
+                )
+                assert res.status_code == 200
+                assert len(net.requests) == 3
+                for req in net.requests:
+                    assert req["data"]["ledg_year"] == year
+                    assert req["data"]["ledg_sessn"] == semester
+                    assert req["data"]["campus"] == campus
+
+
+# -------------------------------------------------------------------------------
+# A2. 셋 중 하나라도 실패·비정상 응답이면 502 + no-store + 고정 문구
+# -------------------------------------------------------------------------------
+
+def _dept_failure_payload(group, kind):
+    name_key = "hakkwaName1" if group == "major" else "fieldName2"
+    code_key = "hakkwaCode1" if group == "major" else "fieldCode2"
+    valid_item = {name_key: "영어학과", code_key: "A4AB2"}
+    valid_single = {"dataCount": 1, "data": [valid_item]}
+    if kind == "connection_error":
+        return requests.ConnectionError("SECRET_CONN_ERR")
+    if kind == "timeout":
+        return requests.Timeout("SECRET_TIMEOUT_ERR")
+    if kind == "http_500":
+        return fake_response("SECRET_HTTP_500", 500)
+    if kind == "http_400_valid_json":
+        return fake_response(wis_encoded(valid_single), 400)
+    if kind == "http_500_valid_json":
+        return fake_response(wis_encoded(valid_single), 500)
+    if kind == "not_json":
+        return "<html>SECRET_HTML 점검 중</html>"
+    if kind == "non_dict_json":
+        return wis_encoded(["unexpected"])
+    if kind == "missing_data_count":
+        return wis_encoded({"data": [valid_item]})
+    if kind == "bool_true_data_count":
+        return wis_encoded({"dataCount": True, "data": [valid_item]})
+    if kind == "bool_false_data_count":
+        return wis_encoded({"dataCount": False})
+    if kind == "negative_data_count":
+        return wis_encoded({"dataCount": -1, "data": []})
+    if kind == "str_data_count":
+        return wis_encoded({"dataCount": "1", "data": [valid_item]})
+    if kind == "zero_count_with_items":
+        return wis_encoded({"dataCount": 0, "data": [valid_item]})
+    if kind == "zero_count_with_dict":
+        return wis_encoded({"dataCount": 0, "data": valid_item})
+    if kind == "nonzero_empty_list":
+        return wis_encoded({"dataCount": 1, "data": []})
+    if kind == "nonzero_null_data":
+        return wis_encoded({"dataCount": 1, "data": None})
+    if kind == "nonzero_missing_data":
+        return wis_encoded({"dataCount": 1})
+    if kind == "count_mismatch_fewer":
+        return wis_encoded({"dataCount": 2, "data": [valid_item]})
+    if kind == "count_mismatch_more":
+        return wis_encoded({"dataCount": 1, "data": [valid_item, valid_item]})
+    if kind == "count_mismatch_dict":
+        return wis_encoded({"dataCount": 2, "data": valid_item})
+    if kind == "non_dict_item":
+        return wis_encoded({"dataCount": 1, "data": ["bad"]})
+    if kind == "null_item":
+        return wis_encoded({"dataCount": 1, "data": [None]})
+    if kind == "missing_name":
+        return wis_encoded({"dataCount": 1, "data": [{code_key: "A4AB2"}]})
+    if kind == "missing_code":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과"}]})
+    if kind == "blank_name":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "", code_key: "A4AB2"}]})
+    if kind == "whitespace_name":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "   ", code_key: "A4AB2"}]})
+    if kind == "empty_code":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: ""}]})
+    if kind == "blank_code":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: "   "}]})
+    if kind == "non_str_name":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: 123, code_key: "A4AB2"}]})
+    if kind == "non_str_code":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: 123}]})
+    raise ValueError(kind)
+
+
+DEPT_FAILURE_EXPECTED_LOG = {
+    "connection_error": "ConnectionError",
+    "timeout": "Timeout",
+    "http_500": "HTTPError",
+    "http_400_valid_json": "HTTPError",
+    "http_500_valid_json": "HTTPError",
+    "not_json": "JSONDecodeError",
+}
+
+
+@pytest.mark.parametrize("group", ["major", "liberal", "basic"])
+@pytest.mark.parametrize("failure_kind", [
+    "connection_error",
+    "timeout",
+    "http_500",
+    "http_400_valid_json",
+    "http_500_valid_json",
+    "not_json",
+    "non_dict_json",
+    "missing_data_count",
+    "bool_true_data_count",
+    "bool_false_data_count",
+    "negative_data_count",
+    "str_data_count",
+    "zero_count_with_items",
+    "zero_count_with_dict",
+    "nonzero_empty_list",
+    "nonzero_null_data",
+    "nonzero_missing_data",
+    "count_mismatch_fewer",
+    "count_mismatch_more",
+    "count_mismatch_dict",
+    "non_dict_item",
+    "null_item",
+    "missing_name",
+    "missing_code",
+    "blank_name",
+    "whitespace_name",
+    "empty_code",
+    "blank_code",
+    "non_str_name",
+    "non_str_code",
+])
+def test_a2_timetable_depts_failure_returns_502_no_store(
+    client, net, set_now, capsys, group, failure_kind
+):
+    # When: major, liberal, basic 중 하나라도 실패하거나 비정상 응답을 준다.
+    # Then: 전체 응답은 502이고 Cache-Control은 no-store이며, 응답 본문과 로그에 예외 메시지가 나오지 않는다.
+    # How: 실패 종류별로 세 목록 각각의 자리에 가짜 오류를 넣고 나머지 둘은 정상 응답으로 둔 채
+    #      GET /api/timetable/depts를 호출해 상태 코드·헤더·고정 오류 문구와 capsys 로그를 검증한다.
+    set_now(NOON)
+    route_wis_depts(net, {DEPT_MNAME_BY_GROUP[group]: _dept_failure_payload(group, failure_kind)})
+
+    res = client.get("/api/timetable/depts", params={"year": 2027, "semester": 1, "campus": "H1"})
+    captured = capsys.readouterr()
+
+    assert res.status_code == 502
+    assert res.headers["cache-control"] == NO_STORE
+    assert res.json() == {"detail": TIMETABLE_DEPTS_ERROR_DETAIL}
+    assert "SECRET_" not in res.text
+    assert "SECRET_" not in captured.out
+    assert captured.err == ""
+    if failure_kind in DEPT_FAILURE_EXPECTED_LOG:
+        expected_exc = DEPT_FAILURE_EXPECTED_LOG[failure_kind]
+        assert captured.out == f"Error fetching timetable depts ({DEPT_MNAME_BY_GROUP[group]}): {expected_exc}\n"
+    else:
+        assert captured.out == ""
+
+
+# -------------------------------------------------------------------------------
+# A3. 허용되지 않은 연도·학기·캠퍼스 차단, 비정규 표기·중복 차단 및 KST/UTC 연도 경계 확인
+# -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("query", [
+    pytest.param({"year": "2023", "semester": "1", "campus": "H1"}, id="year-too-old"),
+    pytest.param({"year": "2028", "semester": "1", "campus": "H1"}, id="year-too-future"),
+    pytest.param({"year": "abc", "semester": "1", "campus": "H1"}, id="year-not-int"),
+    pytest.param({"year": "2026.0", "semester": "1", "campus": "H1"}, id="year-float"),
+    pytest.param({"year": " 2026", "semester": "1", "campus": "H1"}, id="year-leading-space"),
+    pytest.param({"year": "2026 ", "semester": "1", "campus": "H1"}, id="year-trailing-space"),
+    pytest.param({"year": "02026", "semester": "1", "campus": "H1"}, id="year-leading-zero"),
+    pytest.param({"year": "+2026", "semester": "1", "campus": "H1"}, id="year-plus-sign"),
+    pytest.param({"year": "2_026", "semester": "1", "campus": "H1"}, id="year-underscore"),
+    pytest.param({"semester": "1", "campus": "H1"}, id="year-missing"),
+    pytest.param({"year": "2027", "semester": "0", "campus": "H1"}, id="semester-0"),
+    pytest.param({"year": "2027", "semester": "5", "campus": "H1"}, id="semester-5"),
+    pytest.param({"year": "2027", "semester": "x", "campus": "H1"}, id="semester-not-int"),
+    pytest.param({"year": "2027", "semester": "1.0", "campus": "H1"}, id="semester-float"),
+    pytest.param({"year": "2027", "semester": " 1 ", "campus": "H1"}, id="semester-spaces"),
+    pytest.param({"year": "2027", "semester": "01", "campus": "H1"}, id="semester-leading-zero"),
+    pytest.param({"year": "2027", "semester": "+1", "campus": "H1"}, id="semester-plus-sign"),
+    pytest.param({"year": "2027", "campus": "H1"}, id="semester-missing"),
+    pytest.param({"year": "2027", "semester": "1", "campus": "H3"}, id="campus-H3"),
+    pytest.param({"year": "2027", "semester": "1", "campus": "h1"}, id="campus-lowercase"),
+    pytest.param({"year": "2027", "semester": "1", "campus": "SEOUL"}, id="campus-SEOUL"),
+    pytest.param({"year": "2027", "semester": "1", "campus": " H1"}, id="campus-leading-space"),
+    pytest.param({"year": "2027", "semester": "1", "campus": ""}, id="campus-empty"),
+    pytest.param({"year": "2027", "semester": "1"}, id="campus-missing"),
+])
+def test_a3_timetable_depts_rejects_invalid_inputs(client, net, set_now, query):
+    # When: 허용되지 않은 연도, 학기, 캠퍼스나 비정규 표기(소수·공백·선행 0·+·_)를 보내거나 필수 값을 빠뜨린다.
+    # Then: 4xx(400 또는 422)를 돌려주고 학교 서버에는 요청하지 않는다.
+    # How: 시각을 2026-12-30 KST로 고정하고 잘못된 쿼리로 GET /api/timetable/depts를 호출해
+    #      상태 코드가 400/422인지와 net.calls가 비어 있는지 확인한다.
+    set_now(NOON)
+    route_wis_depts(net)
+
+    res = client.get("/api/timetable/depts", params=query)
+
+    assert res.status_code in (400, 422)
+    assert net.calls == []
+
+
+@pytest.mark.parametrize("raw_query", [
+    pytest.param("year=2020&year=2026&semester=1&campus=H1", id="dup-year-invalid-first"),
+    pytest.param("year=2026&year=2026&semester=1&campus=H1", id="dup-year-same"),
+    pytest.param("year=2026&semester=9&semester=1&campus=H1", id="dup-semester-invalid-first"),
+    pytest.param("year=2026&semester=1&semester=1&campus=H1", id="dup-semester-same"),
+    pytest.param("year=2026&semester=1&campus=H3&campus=H1", id="dup-campus-invalid-first"),
+    pytest.param("year=2026&semester=1&campus=H1&campus=H1", id="dup-campus-same"),
+])
+def test_a3_timetable_depts_rejects_duplicate_params(client, net, set_now, raw_query):
+    # When: year, semester, campus 중 하나라도 쿼리에 중복으로 들어온다.
+    # Then: 4xx를 돌려주고 학교 서버에는 요청하지 않는다.
+    # How: 중복 쿼리 문자열을 그대로 GET /api/timetable/depts에 보내 상태 코드와 net.calls를 확인한다.
+    set_now(NOON)
+    route_wis_depts(net)
+
+    res = client.get(f"/api/timetable/depts?{raw_query}")
+
+    assert res.status_code in (400, 422)
+    assert net.calls == []
+
+
+def test_a3_timetable_depts_ignores_unknown_params(client, net, set_now):
+    # When: 허용된 year, semester, campus 외에 모르는 추가 파라미터(중복 포함)가 함께 들어온다.
+    # Then: 모르는 파라미터는 무시하고 정상적으로 200을 돌려준다.
+    # How: foo=1&foo=2를 붙인 쿼리로 GET /api/timetable/depts를 호출해 200과 3회 학교 호출을 확인한다.
+    set_now(NOON)
+    route_wis_depts(net)
+
+    res = client.get("/api/timetable/depts?year=2026&semester=1&campus=H1&foo=1&foo=2")
+
+    assert res.status_code == 200
+    assert len(net.calls) == 3
+
+
+@pytest.mark.parametrize("utc_now, allowed_years, rejected_years", [
+    pytest.param(
+        datetime(2026, 12, 31, 14, 59, 59, tzinfo=timezone.utc),  # 2026-12-31 23:59:59 KST
+        (2024, 2027),
+        (2023, 2028),
+        id="before-kst-new-year",
+    ),
+    pytest.param(
+        datetime(2026, 12, 31, 15, 0, 0, tzinfo=timezone.utc),  # 2027-01-01 00:00:00 KST (UTC는 2026)
+        (2025, 2028),
+        (2024, 2029),
+        id="kst-2027-while-utc-2026",
+    ),
+])
+def test_a3_timetable_depts_year_boundary_uses_kst(
+    client, net, set_now, utc_now, allowed_years, rejected_years
+):
+    # When: KST와 UTC의 해가 같거나 달라지는 연도 경계 시각에 허용 범위 양 끝과 바깥 연도를 요청한다.
+    # Then: KST 올해 기준 [올해-2, 올해+1]은 200이고, 바깥 연도는 4xx이며 학교에 요청하지 않는다.
+    # How: UTC 시각을 고정해 KST 연도가 바뀌는 순간(2026-12-31 15:00:00 UTC = 2027-01-01 00:00:00 KST)
+    #      전후로 경계 연도를 요청해 상태 코드와 학교 호출 횟수를 확인한다.
+    set_now(utc_now)
+    route_wis_depts(net)
+
+    for year in rejected_years:
+        net.calls.clear()
+        res = client.get("/api/timetable/depts", params={"year": year, "semester": 1, "campus": "H1"})
+        assert res.status_code in (400, 422)
+        assert net.calls == []
+
+    for year in allowed_years:
+        net.calls.clear()
+        res = client.get("/api/timetable/depts", params={"year": year, "semester": 1, "campus": "H1"})
+        assert res.status_code == 200
+        assert len(net.calls) == 3
+
+
+# -------------------------------------------------------------------------------
+# A4. 구버전 확장 형식 그대로 POST /api/timetable 호환성 유지
+# -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("year, semester", [
+    pytest.param("2026", "1", id="legacy-str-2026"),
+    pytest.param(2026, 1, id="legacy-int-2026"),
+    pytest.param("2021", "1", id="legacy-str-2021"),
+    pytest.param(2021, 3, id="legacy-int-2021"),
+])
+def test_a4_post_timetable_legacy_contract(client, net, set_now, year, semester):
+    # When: 구버전 확장(2.2.2 이하) 형식 그대로 POST /api/timetable을 부른다(숫자 year/semester, 2021년 포함).
+    # Then: 응답 필드(c_id, c_name, professor, time, area, credit, capacity, note, grade)와 값,
+    #       학교로 보내는 파라미터가 기존(origin/main)과 완전히 같다.
+    # How: 시각을 2026-12-30 KST로 고정하고 가짜 WIS 강좌 응답을 설정한 뒤
+    #      POST /api/timetable로 구버전 본문을 보내 응답 JSON과 전송된 form 파라미터를 비교한다.
+    set_now(NOON)
+    net.routes["wis.hufs.ac.kr/hufs"] = wis_encoded({
+        "dataCount": 1,
+        "data": [{
+            "lssnCd": "A01101101",
+            "subjtNaKr": "영어학개론",
+            "empNm": "홍길동",
+            "dayTime": "월 1 2 (0101)",
+            "comptFldNm": "전공",
+            "unitNum": "3",
+            "lectrOffrNo": "35",
+            "lectrConstNo": "40",
+            "etc": "원어강의",
+            "dstGrad": "1",
+        }],
+    })
+
+    body = {
+        "year": year,
+        "semester": semester,
+        "campus": "H1",
+        "dept_code": "A4AB2",
+        "keyword": "",
+        "gubun": "1",
+        "professor": "",
+        "days": {},
+        "times": {},
+    }
+    res = client.post("/api/timetable", json=body)
+
+    assert res.status_code == 200
+    assert res.json() == [{
+        "c_id": "A01101101",
+        "c_name": "영어학개론",
+        "professor": "홍길동",
+        "time": "월 1 2 (0101)",
+        "area": "전공",
+        "credit": "3",
+        "capacity": "35/40",
+        "note": "원어강의",
+        "grade": "1",
+    }]
+
+    assert len(net.requests) == 1
+    sent = net.requests[0]
+    assert sent["url"] == "https://wis.hufs.ac.kr/hufs"
+    assert sent["headers"] == TIMETABLE_WIS_EXPECTED_HEADERS
+    assert sent["timeout"] == 10
+    assert sent["data"] == {
+        "mName": "getDataLssnLista",
+        "cName": "hufs.stu1.STU1_C009",
+        "org_sect": "A",
+        "ledg_year": year,
+        "ledg_sessn": semester,
+        "campus": "H1",
+        "crs_strct_cd": "A4AB2",
+        "gubun": "1",
+        "subjt_nm": "",
+        "won": "",
+        "cyber": "",
+        "emp_nm": "",
+        "pf": "%",
+        **{f"d{i}": "N" for i in range(1, 7)},
+        **{f"t{i}": "N" for i in range(1, 13)},
+    }
+
+
+def test_a4_post_timetable_days_times_and_pf_fallback(client, net, set_now):
+    # When: POST /api/timetable에 days·times 필터를 넣고 pf를 빈 문자열("")로 보낸다.
+    # Then: 선택한 요일·교시만 "Y"로 학교 요청에 반영되고, 빈 pf는 "%"로 폴백되어 전송된다.
+    # How: days={"d1": "Y", "d3": "Y"}, times={"t2": "Y", "t12": "Y"}, pf="" 본문으로
+    #      POST /api/timetable을 호출해 학교로 나간 form 파라미터를 검증한다.
+    set_now(NOON)
+    net.routes["wis.hufs.ac.kr/hufs"] = wis_encoded({"dataCount": 0, "data": []})
+
+    body = {
+        "year": "2026",
+        "semester": "1",
+        "campus": "H1",
+        "dept_code": "A4AB2",
+        "keyword": "",
+        "gubun": "1",
+        "professor": "",
+        "pf": "",
+        "days": {"d1": "Y", "d3": "Y"},
+        "times": {"t2": "Y", "t12": "Y"},
+    }
+    res = client.post("/api/timetable", json=body)
+
+    assert res.status_code == 200
+    assert res.json() == []
+    assert len(net.requests) == 1
+    sent_data = net.requests[0]["data"]
+    assert sent_data["pf"] == "%"
+    assert sent_data["d1"] == "Y"
+    assert sent_data["d3"] == "Y"
+    for day_key in ("d2", "d4", "d5", "d6"):
+        assert sent_data[day_key] == "N"
+    assert sent_data["t2"] == "Y"
+    assert sent_data["t12"] == "Y"
+    for idx in range(1, 13):
+        if idx not in (2, 12):
+            assert sent_data[f"t{idx}"] == "N"
+
+
+def test_a4_post_timetable_keyword_and_professor_params(client, net, set_now):
+    # When: POST /api/timetable에 keyword와 professor 검색어를 넣어 부른다.
+    # Then: 학교 요청의 subjt_nm과 emp_nm에 넣은 값이 그대로 전달된다.
+    # How: keyword="영어", professor="홍길동" 본문으로 POST /api/timetable을 호출해
+    #      학교로 전송된 form 파라미터의 subjt_nm, emp_nm 값을 검증한다.
+    set_now(NOON)
+    net.routes["wis.hufs.ac.kr/hufs"] = wis_encoded({"dataCount": 0, "data": []})
+
+    body = {
+        "year": "2026",
+        "semester": "1",
+        "campus": "H1",
+        "dept_code": "A4AB2",
+        "keyword": "영어",
+        "gubun": "1",
+        "professor": "홍길동",
+        "days": {},
+        "times": {},
+    }
+    res = client.post("/api/timetable", json=body)
+
+    assert res.status_code == 200
+    assert res.json() == []
+    assert len(net.requests) == 1
+    assert net.requests[0]["data"]["subjt_nm"] == "영어"
+    assert net.requests[0]["data"]["emp_nm"] == "홍길동"
+
+
+def test_a4_post_timetable_single_dict_course(client, net, set_now):
+    # When: 학교가 강의 1건 응답의 data를 리스트가 아니라 dict 하나로 돌려준다.
+    # Then: 1건짜리 리스트로 정규화되어 기존 응답 필드 9개와 값으로 200을 돌려준다.
+    # How: data가 단일 dict인 가짜 WIS 응답을 설정하고 POST /api/timetable을 호출해 응답 JSON을 확인한다.
+    set_now(NOON)
+    net.routes["wis.hufs.ac.kr/hufs"] = wis_encoded({
+        "dataCount": 1,
+        "data": {
+            "lssnCd": "A01101101",
+            "subjtNaKr": "영어학개론",
+            "empNm": "홍길동",
+            "dayTime": "월 1 2 (0101)",
+            "comptFldNm": "전공",
+            "unitNum": "3",
+            "lectrOffrNo": "35",
+            "lectrConstNo": "40",
+            "etc": "원어강의",
+            "dstGrad": "1",
+        },
+    })
+
+    body = {
+        "year": "2026",
+        "semester": "1",
+        "campus": "H1",
+        "dept_code": "A4AB2",
+        "keyword": "",
+        "gubun": "1",
+        "professor": "",
+        "days": {},
+        "times": {},
+    }
+    res = client.post("/api/timetable", json=body)
+
+    assert res.status_code == 200
+    assert res.json() == [{
+        "c_id": "A01101101",
+        "c_name": "영어학개론",
+        "professor": "홍길동",
+        "time": "월 1 2 (0101)",
+        "area": "전공",
+        "credit": "3",
+        "capacity": "35/40",
+        "note": "원어강의",
+        "grade": "1",
+    }]
+
+
+# -------------------------------------------------------------------------------
+# A5. 미공개 학기(0건 또는 "전체"만 있음)는 200 + 1시간 캐시
+# -------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("group", ["major", "liberal", "basic"])
+@pytest.mark.parametrize("empty_payload", [
+    pytest.param({"dataCount": 0}, id="no-data-key"),
+    pytest.param({"dataCount": 0, "data": None}, id="null-data"),
+    pytest.param({"dataCount": 0, "data": []}, id="empty-list-data"),
+])
+def test_a5_timetable_depts_empty_list_caches_one_hour(
+    client, net, set_now, group, empty_payload
+):
+    # When: 아직 공개되지 않은 학기라 일부 목록이 dataCount=0(data 생략 또는 null)으로 온다.
+    # Then: HTTP 200이고 해당 목록은 빈 배열이며 1시간만 캐시된다.
+    # How: 세 목록 중 하나에 0건 응답을 주고 GET /api/timetable/depts를 호출해
+    #      200 상태 코드, 해당 목록의 빈 배열, 1시간 Cache-Control 헤더를 확인한다.
+    set_now(NOON)
+    route_wis_depts(net, {DEPT_MNAME_BY_GROUP[group]: wis_encoded(empty_payload)})
+
+    res = client.get("/api/timetable/depts", params={"year": 2027, "semester": 3, "campus": "H1"})
+
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == TIMETABLE_DEPTS_CACHE_HOUR
+    body = res.json()
+    assert body[group] == []
+    for other in ("major", "liberal", "basic"):
+        if other != group:
+            assert len(body[other]) == 2
+
+
+@pytest.mark.parametrize("group, code, as_dict", [
+    pytest.param("liberal", "3%", True, id="liberal-3%-dict"),
+    pytest.param("liberal", "3%", False, id="liberal-3%-list"),
+    pytest.param("basic", "7%", True, id="basic-7%-dict"),
+    pytest.param("basic", "7%", False, id="basic-7%-list"),
+    pytest.param("major", "3%", False, id="major-3%-list"),
+])
+def test_a5_timetable_depts_wildcard_only_caches_one_hour(
+    client, net, set_now, group, code, as_dict
+):
+    # When: 일부 목록에 "전체" 항목(코드 3% 또는 7%)만 있고 실제 학과·영역이 없다.
+    # Then: HTTP 200이고 응답에는 "전체" 항목을 그대로 넣되 1시간만 캐시된다.
+    # How: 지정한 목록만 "전체"(dict 단건 또는 1건 리스트)로 응답하게 하고
+    #      GET /api/timetable/depts의 상태 코드·본문·1시간 Cache-Control 헤더를 확인한다.
+    set_now(NOON)
+    name_key = "hakkwaName1" if group == "major" else "fieldName2"
+    code_key = "hakkwaCode1" if group == "major" else "fieldCode2"
+    raw_item = {name_key: "전체", code_key: code}
+    payload = {"dataCount": 1, "data": raw_item if as_dict else [raw_item]}
+    route_wis_depts(net, {DEPT_MNAME_BY_GROUP[group]: wis_encoded(payload)})
+
+    res = client.get("/api/timetable/depts", params={"year": 2027, "semester": 3, "campus": "H1"})
+
+    assert res.status_code == 200
+    assert res.headers["cache-control"] == TIMETABLE_DEPTS_CACHE_HOUR
+    assert res.json()[group] == [{"name": "전체", "code": code}]
