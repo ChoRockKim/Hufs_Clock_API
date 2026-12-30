@@ -273,7 +273,7 @@ MEAL_DATE_ID_RE = re.compile(r"^date_(\d{4}-\d{2}-\d{2})$")
 
 
 def _meal_week_segments(today: date) -> List[Tuple[date, date]]:
-    """일요일 시작 주간을 달별로 나눕니다. 한 달 안이면 1개, 두 달에 걸치면 2개입니다."""
+    """일요일 시작 주간을 달별로 나눕니다. 한 달 안이거나 일요일만 지난달이면 1개, 그 외 두 달에 걸치면 2개입니다."""
     start_of_week = today - timedelta(days=(today.weekday() + 1) % 7)
     end_of_week = start_of_week + timedelta(days=6)
     if (start_of_week.year, start_of_week.month) == (end_of_week.year, end_of_week.month):
@@ -281,10 +281,31 @@ def _meal_week_segments(today: date) -> List[Tuple[date, date]]:
     first_month_last = calendar.monthrange(start_of_week.year, start_of_week.month)[1]
     first_month_end = date(start_of_week.year, start_of_week.month, first_month_last)
     second_month_start = date(end_of_week.year, end_of_week.month, 1)
+    if first_month_end == start_of_week:
+        return [(second_month_start, end_of_week)]
     return [
         (start_of_week, first_month_end),
         (second_month_start, end_of_week),
     ]
+
+
+def _has_merged_cell(table: Any) -> bool:
+    """표에 colspan이나 rowspan이 1보다 큰 칸이 있는지 확인합니다."""
+    for cell in table.find_all(["th", "td"]):
+        for attr in ("colspan", "rowspan"):
+            raw = cell.get(attr)
+            if raw is None:
+                continue
+            text = str(raw).strip()
+            if not text:
+                continue
+            try:
+                span = int(text)
+            except ValueError:
+                return True
+            if span != 1:
+                return True
+    return False
 
 
 def _extract_meal_cell(td: Any, campus_path: str, meal_time: str) -> Dict[str, str]:
@@ -336,13 +357,14 @@ def _fetch_meal_segment(
     today: date,
     seg_start: date,
     seg_end: date,
+    caf_id: Optional[str] = None,
 ) -> Optional[List[Tuple[str, Dict[int, Dict[str, str]]]]]:
     """한 달 구간의 학식 표를 요청해 (식사 이름, {요일인덱스(월=0..토=5): 메뉴}) 목록으로 돌려줍니다."""
     try:
-        caf_id = "h101" if campus_path == "1" else "h203"
+        target_caf_id = caf_id or ("h101" if campus_path == "1" else "h203")
         # payload 구성 (selDate는 공식 페이지가 보내는 값과 동일하게 유지)
         payload = {
-            "selCafId": caf_id,
+            "selCafId": target_caf_id,
             "selWeekFirstDay": seg_start.day,
             "selWeekLastDay": seg_end.day,
             "selYear": seg_start.year,
@@ -358,6 +380,8 @@ def _fetch_meal_segment(
         table = soup.find('table')
         if not table:
             raise ValueError("학식 표를 찾을 수 없습니다.")
+        if _has_merged_cell(table):
+            raise ValueError("학식 표에 합쳐진 칸이 있습니다.")
 
         thead = table.find('thead')
         header_scope = thead if thead is not None else table
@@ -416,8 +440,11 @@ def _fetch_meal_segment(
         return None
 
 
-def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
-    """HUFS 학식 API를 호출하여 이번 주 학식 메뉴를 가져옵니다."""
+def _crawl_meals_by_campus(
+    campus_path: str,
+    caf_id: Optional[str] = None,
+) -> Optional[List[Dict[str, Any]]]:
+    """HUFS 학식 API를 호출하여 이번 주 식단 메뉴를 가져옵니다."""
     try:
         kst = timezone(timedelta(hours=9))
         today = datetime.now(kst).date()
@@ -425,11 +452,11 @@ def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
 
         if len(segments) == 1:
             seg_start, seg_end = segments[0]
-            segment_results = [_fetch_meal_segment(campus_path, today, seg_start, seg_end)]
+            segment_results = [_fetch_meal_segment(campus_path, today, seg_start, seg_end, caf_id)]
         else:
             with ThreadPoolExecutor(max_workers=len(segments)) as pool:
                 futures = [
-                    pool.submit(_fetch_meal_segment, campus_path, today, seg_start, seg_end)
+                    pool.submit(_fetch_meal_segment, campus_path, today, seg_start, seg_end, caf_id)
                     for seg_start, seg_end in segments
                 ]
                 segment_results = [future.result() for future in futures]
@@ -437,16 +464,20 @@ def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
         if any(result is None for result in segment_results):
             return None
 
-        merged: Dict[str, List[Dict[str, str]]] = {}
+        merged: Dict[Tuple[str, int], List[Dict[str, str]]] = {}
         for segment_rows in segment_results:
+            seen_counts: Dict[str, int] = {}
             for meal_time, day_menus in segment_rows:
-                if meal_time not in merged:
-                    merged[meal_time] = [{"name": "", "price": ""} for _ in range(6)]
-                row_menus = merged[meal_time]
+                occurrence = seen_counts.get(meal_time, 0)
+                seen_counts[meal_time] = occurrence + 1
+                key = (meal_time, occurrence)
+                if key not in merged:
+                    merged[key] = [{"name": "", "price": ""} for _ in range(6)]
+                row_menus = merged[key]
                 for weekday_idx, menu in day_menus.items():
                     row_menus[weekday_idx] = menu
 
-        return [{"time": meal_time, "menus": menus} for meal_time, menus in merged.items()]
+        return [{"time": meal_time, "menus": menus} for (meal_time, _), menus in merged.items()]
     except Exception as e:
         print(f"Error crawling meals for campus {campus_path}:", str(e))
         return None
@@ -454,6 +485,16 @@ def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
 def crawl_meals() -> Optional[List[Dict[str, Any]]]:
     """인문캠퍼스 학식 메뉴를 크롤링합니다."""
     return _crawl_meals_by_campus("1")
+
+def crawl_faculty_meals() -> Optional[List[Dict[str, Any]]]:
+    """인문캠퍼스 교수회관 석식 메뉴를 크롤링합니다."""
+    meals = _crawl_meals_by_campus("1", caf_id="h102")
+    if meals is None:
+        return None
+    return [
+        meal for meal in meals
+        if "석식" in meal["time"] and any(menu["name"] for menu in meal["menus"])
+    ]
 
 def crawl_global_meals() -> Optional[List[Dict[str, Any]]]:
     """글로벌캠퍼스 학식 메뉴를 크롤링합니다."""
@@ -464,20 +505,30 @@ def crawl_global_meals() -> Optional[List[Dict[str, Any]]]:
 # 3. API 엔드포인트
 # ===============================================================================
 
-def _build_data_response(response: Response, crawl_campus_meals) -> Dict[str, Any]:
-    """학사일정·공지 2종·학식을 동시에 크롤링해 응답 본문을 만들고 캐시 헤더를 정합니다."""
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [
-            pool.submit(get_schedule),
-            pool.submit(crawl_notices, "https://www.hufs.ac.kr/hufs/11281/subview.do"),
-            pool.submit(crawl_notices, "https://www.hufs.ac.kr/hufs/11282/subview.do"),
-            pool.submit(crawl_campus_meals),
-        ]
-        results = [future.result() for future in futures]
-    schedule, general_notices, haksa_notices, meals = results
+def _build_data_response(
+    response: Response,
+    crawl_campus_meals,
+    crawl_extra_meals=None,
+) -> Dict[str, Any]:
+    """학사일정·공지 2종·학식(·교수회관 석식)을 동시에 크롤링해 응답 본문을 만들고 캐시 헤더를 정합니다."""
+    tasks = [
+        (get_schedule, ()),
+        (crawl_notices, ("https://www.hufs.ac.kr/hufs/11281/subview.do",)),
+        (crawl_notices, ("https://www.hufs.ac.kr/hufs/11282/subview.do",)),
+        (crawl_campus_meals, ()),
+    ]
+    if crawl_extra_meals is not None:
+        tasks.append((crawl_extra_meals, ()))
 
-    # 하나라도 실패(None)했으면 빈 값이 CDN 에 남지 않게 한다
-    failed = any(result is None for result in results)
+    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+        futures = [pool.submit(fn, *args) for fn, args in tasks]
+        results = [future.result() for future in futures]
+
+    core_results = results[:4]
+    schedule, general_notices, haksa_notices, meals = core_results
+
+    # 하나라도 실패(None)했으면 빈 값이 CDN 에 남지 않게 한다. 교수회관 실패는 캐시 정책에 영향을 주지 않는다.
+    failed = any(result is None for result in core_results)
     response.headers["Cache-Control"] = NO_STORE if failed else CACHE_DATA
 
     all_notices = sorted(
@@ -485,17 +536,20 @@ def _build_data_response(response: Response, crawl_campus_meals) -> Dict[str, An
         key=lambda x: x.get('date', '0000-00-00'),
         reverse=True
     )
-    return {
+    body: Dict[str, Any] = {
         "schedule": schedule or {},
         "notices": all_notices,
         "meals": meals or [],
-        "timestamp": datetime.now().isoformat()
     }
+    if crawl_extra_meals is not None:
+        body["faculty_meals"] = results[4] or []
+    body["timestamp"] = datetime.now().isoformat()
+    return body
 
 @app.get("/api/data")
 def get_all_data(response: Response):
     """인문캠퍼스 데이터를 반환합니다."""
-    return _build_data_response(response, crawl_meals)
+    return _build_data_response(response, crawl_meals, crawl_faculty_meals)
 
 @app.get('/api/global/data')
 def get_global_data(response: Response):
