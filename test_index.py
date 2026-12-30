@@ -63,12 +63,14 @@ class FakeNetwork:
     def __init__(self):
         self.routes = {}
         self.calls = []
+        self.params = {}
         self.before_answer = lambda: None
         self._lock = threading.Lock()
 
     def request(self, url, **kwargs):
         with self._lock:
             self.calls.append(url)
+            self.params[url.rsplit('/', 1)[-1]] = kwargs.get("params")
         self.before_answer()
         for part, result in self.routes.items():
             if part in url:
@@ -302,30 +304,67 @@ def test_library_failure_is_not_cached(net, failure):
 # /api/weather
 # ===============================================================================
 
+KST = timezone(timedelta(hours=9))
+NOON = datetime(2026, 12, 30, 12, 30, tzinfo=KST)
+
+
 def weather_json(items):
     return json.dumps({"response": {"body": {"items": {"item": items}}}})
 
 
-CURRENT_WEATHER = weather_json([{"category": "T1H", "obsrValue": "3"}])
+def current_json(temp="3"):
+    return weather_json([{"category": "T1H", "obsrValue": temp}])
+
+
+def forecast_json(now=NOON, without=None):
+    """전날 23시 발표분. 오늘은 -6/5, 내일은 -3/3 이고 without 항목은 오늘 것만 뺀다."""
+    today, tomorrow = now.strftime("%Y%m%d"), (now + timedelta(days=1)).strftime("%Y%m%d")
+    return weather_json([
+        {"category": category, "fcstDate": date, "fcstTime": time_, "fcstValue": value}
+        for date, category, time_, value in (
+            (today, "SKY", "0600", "1"), (today, "TMN", "0600", "-6"), (today, "TMX", "1500", "5"),
+            (tomorrow, "SKY", "0600", "4"), (tomorrow, "TMN", "0600", "-3"), (tomorrow, "TMX", "1500", "3"))
+        if not (date == today and category == without)])
+
+
 NO_WEATHER_DATA = '{"response": {"header": {"resultCode": "03"}}}'
 
 
-def forecast_json():
-    tomorrow = (datetime.now(timezone(timedelta(hours=9))) + timedelta(days=1)).strftime("%Y%m%d")
-    return weather_json([
-        {"category": category, "fcstDate": tomorrow, "fcstTime": "0600", "fcstValue": value}
-        for category, value in (("SKY", "1"), ("TMN", "-2"), ("TMX", "5"))])
+@pytest.fixture
+def set_now(monkeypatch):
+    """index.py 가 보는 현재 시각을 고정한다."""
+    def set_to(now):
+        class FrozenDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        monkeypatch.setattr(index, "datetime", FrozenDatetime)
+
+    return set_to
 
 
-def test_weather_success(net):
-    net.routes = {"getUltraSrtNcst": CURRENT_WEATHER, "getVilageFcst": forecast_json()}
+@pytest.fixture
+def kma(net, set_now):
+    """기상청 API 가 모두 정상인 2026-12-30 낮."""
+    set_now(NOON)
+    net.routes = {"getUltraSrtNcst": current_json(), "getVilageFcst": forecast_json()}
+    return net
 
+
+def test_weather_success(kma, capsys):
     body, cache = call(index.get_weather, campus="SEOUL")
 
     assert cache == "public, max-age=0, s-maxage=600, stale-while-revalidate=600"
+    assert body == {
+        "status": "success",
+        "campus": "SEOUL",
+        "checkTime": "20261230 12",
+        "forecastTime": "20261229 23",
+        "data": {"temp": "3", "humidity": "-", "rainType": "0", "sky": "1", "tmn": "-6", "tmx": "5"},
+    }
     assert list(body) == ["status", "campus", "checkTime", "forecastTime", "data"]
-    assert body["data"] == {
-        "temp": "3", "humidity": "-", "rainType": "0", "sky": "1", "tmn": "-2", "tmx": "5"}
+    assert capsys.readouterr().out == ""
 
 
 @pytest.mark.parametrize("current, forecast, status", [
@@ -333,11 +372,11 @@ def test_weather_success(net):
     pytest.param(fake_response("", 500), "", "error", id="http500"),
     pytest.param("<xml/>", "", "error", id="not-json"),
     pytest.param(NO_WEATHER_DATA, "", "error", id="no-current-data"),
-    pytest.param(CURRENT_WEATHER, requests.Timeout(), "error", id="forecast-timeout"),
-    pytest.param(CURRENT_WEATHER, NO_WEATHER_DATA, "success", id="no-forecast-data"),
+    pytest.param(current_json(), requests.Timeout(), "error", id="forecast-timeout"),
+    pytest.param(current_json(), NO_WEATHER_DATA, "success", id="no-forecast-data"),
 ])
-def test_weather_failure_is_not_cached(net, current, forecast, status):
-    net.routes = {"getUltraSrtNcst": current, "getVilageFcst": forecast}
+def test_weather_failure_is_not_cached(kma, current, forecast, status):
+    kma.routes = {"getUltraSrtNcst": current, "getVilageFcst": forecast}
 
     body, cache = call(index.get_weather, campus="SEOUL")
 
@@ -345,17 +384,72 @@ def test_weather_failure_is_not_cached(net, current, forecast, status):
     assert body["status"] == status
 
 
-def test_weather_with_blank_temperature_is_not_cached(net):
-    net.routes = {
-        "getUltraSrtNcst": weather_json([{"category": "T1H", "obsrValue": ""}]),
-        "getVilageFcst": forecast_json(),
-    }
+def test_weather_with_blank_temperature_is_not_cached(kma):
+    kma.routes["getUltraSrtNcst"] = current_json("")
 
     body, cache = call(index.get_weather, campus="SEOUL")
 
     assert cache == NO_STORE
     assert body["status"] == "success"
     assert body["data"]["temp"] == ""
+
+
+@pytest.mark.parametrize("api", ["getUltraSrtNcst", "getVilageFcst"])
+@pytest.mark.parametrize("failure, message, log", [
+    pytest.param(fake_response("", 500), "날씨 API 서버 에러가 발생했습니다.",
+                 "HTTPError (status 500)", id="http500"),
+    pytest.param(requests.ConnectionError("자세한 내용"), "알 수 없는 에러가 발생했습니다.",
+                 "ConnectionError", id="connection"),
+    pytest.param("<xml/>", "날씨 API로부터 받은 데이터가 올바른 JSON 형식이 아닙니다.",
+                 "JSONDecodeError", id="not-json"),
+])
+def test_weather_error_uses_fixed_message(kma, capsys, api, failure, message, log):
+    kma.routes[api] = failure
+
+    body, _ = call(index.get_weather, campus="SEOUL")
+
+    assert body == {"status": "error", "message": message}
+    assert capsys.readouterr().out == f"Error fetching weather: {log}\n"
+
+
+@pytest.mark.parametrize("now, announced", [
+    pytest.param(NOON, "20261229", id="noon"),
+    pytest.param(datetime(2026, 12, 30, 0, 0, 1, tzinfo=KST), "20261229", id="just-after-midnight"),
+    pytest.param(datetime(2026, 12, 31, 23, 59, 59, tzinfo=KST), "20261230", id="last-second-of-year"),
+    pytest.param(datetime(2027, 1, 1, 0, 0, 1, tzinfo=KST), "20261231", id="new-year"),
+])
+def test_weather_uses_todays_min_and_max(kma, set_now, now, announced):
+    set_now(now)
+    kma.routes["getVilageFcst"] = forecast_json(now)
+
+    body, _ = call(index.get_weather, campus="SEOUL")
+
+    assert (body["data"]["tmn"], body["data"]["tmx"]) == ("-6", "5")
+    forecast_params = kma.params["getVilageFcst"]
+    assert (forecast_params["base_date"], forecast_params["base_time"]) == (announced, "2300")
+
+
+@pytest.mark.parametrize("missing, expected", [("TMN", ("-", "5")), ("TMX", ("-6", "-"))])
+def test_weather_without_min_or_max_keeps_the_rest(kma, missing, expected):
+    kma.routes["getVilageFcst"] = forecast_json(without=missing)
+
+    body, cache = call(index.get_weather, campus="SEOUL")
+
+    assert cache == NO_STORE
+    assert body["status"] == "success"
+    assert (body["data"]["tmn"], body["data"]["tmx"]) == expected
+    assert (body["data"]["temp"], body["data"]["sky"]) == ("3", "1")
+
+
+@pytest.mark.parametrize("campus, grid", [
+    ("SEOUL", (61, 127)), ("seoul", (61, 127)), ("GLOBAL", (65, 122)), ("global", (65, 122)),
+])
+def test_weather_campus_is_case_insensitive(kma, campus, grid):
+    body, _ = call(index.get_weather, campus=campus)
+
+    assert body["campus"] == campus
+    for api in ("getUltraSrtNcst", "getVilageFcst"):
+        assert (kma.params[api]["nx"], kma.params[api]["ny"]) == grid
 
 
 # ===============================================================================

@@ -447,7 +447,7 @@ def get_weather(response: Response, campus: str = Query("SEOUL")):
     """날씨 정보를 반환합니다."""
     # 아래 오류 경로는 모두 200 으로 응답하므로, 성공을 확인한 뒤에만 캐시를 켠다
     response.headers["Cache-Control"] = NO_STORE
-    axis = CAMPUS_AXIS.get(campus, CAMPUS_AXIS['SEOUL'])
+    axis = CAMPUS_AXIS.get(campus.upper(), CAMPUS_AXIS['SEOUL'])
     nx = axis['nx']
     ny = axis['ny']
 
@@ -493,9 +493,6 @@ def get_weather(response: Response, campus: str = Query("SEOUL")):
         response_current = requests.get(url_current, params=params_current, timeout=15)
         response_current.raise_for_status()
 
-        # 디버깅: 실제 응답 텍스트 확인
-        print(f"[DEBUG] Current Weather API Raw Response: {response_current.text}")
-        
         data_current = response_current.json()
         
         # 응답 구조 검증
@@ -533,15 +530,7 @@ def get_weather(response: Response, campus: str = Query("SEOUL")):
         response_forecast = requests.get(url_forecast, params=params_forecast, timeout=15)
         response_forecast.raise_for_status()
 
-        # 디버깅: 실제 응답 텍스트 확인
-        print(f"[DEBUG] Forecast API Raw Response: {response_forecast.text}")
-
         data_forecast = response_forecast.json()
-        has_forecast = False
-        
-        # 디버깅: 단기예보 API 파라미터 출력
-        print(f"[DEBUG] Forecast params - date: {forecast_date}, time: {forecast_time}")
-        print(f"[DEBUG] Forecast API response keys: {data_forecast.get('response', {}).get('body', {}).get('items', {})}")
         
         if 'response' in data_forecast and 'body' in data_forecast['response']:
             if 'items' in data_forecast['response']['body'] and 'item' in data_forecast['response']['body']['items']:
@@ -550,24 +539,15 @@ def get_weather(response: Response, campus: str = Query("SEOUL")):
                 # items가 리스트가 아닌 경우 처리
                 if not isinstance(items_forecast, list):
                     items_forecast = [items_forecast]
-                has_forecast = bool(items_forecast)
                 
                 # 단기예보 데이터 파싱
-                kst = timezone(timedelta(hours=9))
-                today = datetime.now(kst)
-                today_str = today.strftime('%Y%m%d')
-                tomorrow_str = (today + timedelta(days=1)).strftime('%Y%m%d')
-                
-                # forecast_time이 2300인 경우: 전날 23:00 발표분
-                # 이 경우 API의 fcstDate는 내일(tomorrow)을 가리킴
-                # 따라서 내일 날짜의 TMN/TMX가 실제로는 오늘의 최저/최고 기온
-                target_tmn_date = tomorrow_str if forecast_time == "2300" else today_str
-                target_tmx_date = tomorrow_str if forecast_time == "2300" else today_str
+                today_str = now.strftime('%Y%m%d')
+                tomorrow_str = (now + timedelta(days=1)).strftime('%Y%m%d')
                 
                 # SKY는 시간대별로 다르므로 최신 시간대 선택 (오늘 날짜 우선)
                 sky_time = '0000'
                 sky_date = ''
-                # TMN, TMX는 하루에 한 번만 제공되므로 첫 번째 값 사용
+                # 전날 23:00 발표분에는 오늘과 그 이후 날짜의 TMN, TMX 가 하루에 하나씩 들어 있다
                 tmn_found = False
                 tmx_found = False
                 
@@ -592,26 +572,16 @@ def get_weather(response: Response, campus: str = Query("SEOUL")):
                                     sky_time = fcst_time
                                     sky_date = fcst_date
                     elif category == 'TMN': # 최저기온
-                        # target_tmn_date와 일치하는 TMN 찾기
-                        if fcst_date == target_tmn_date and not tmn_found:
+                        if fcst_date == today_str and not tmn_found:
                             result['tmn'] = item['fcstValue']
                             tmn_found = True
                     elif category == 'TMX': # 최고기온
-                        # target_tmx_date와 일치하는 TMX 찾기
-                        if fcst_date == target_tmx_date and not tmx_found:
+                        if fcst_date == today_str and not tmx_found:
                             result['tmx'] = item['fcstValue']
                             tmx_found = True
-                
-                # 디버깅 로그
-                print(f"[DEBUG] forecast_time={forecast_time}, target_tmn_date={target_tmn_date}, target_tmx_date={target_tmx_date}")
-                if not tmn_found:
-                    print(f"[DEBUG] TMN not found")
-                if not tmx_found:
-                    print(f"[DEBUG] TMX not found. Available candidates: {tmx_candidates}")
-        
-        # 실황 기온이나 예보가 빠진 응답은 캐시하지 않는다
-        has_temp = result['temp'] is not None and str(result['temp']).strip() not in ("", "-")
-        if has_forecast and has_temp:
+
+        # 현재·최저·최고 기온 중 하나라도 빠진 응답은 캐시하지 않는다
+        if all(str(result[key]).strip() not in ("", "-", "None") for key in ("temp", "tmn", "tmx")):
             response.headers["Cache-Control"] = CACHE_WEATHER
 
         return {
@@ -622,13 +592,16 @@ def get_weather(response: Response, campus: str = Query("SEOUL")):
             "data": result
         }
 
-    except requests.exceptions.HTTPError as http_err:
-        return {"status": 'error', "message": f"날씨 API 서버 에러가 발생했습니다: {http_err}"}
-    except ValueError:
+    except requests.exceptions.HTTPError as e:
+        print(f"Error fetching weather: {type(e).__name__} (status {e.response.status_code})")
+        return {"status": 'error', "message": "날씨 API 서버 에러가 발생했습니다."}
+    except ValueError as e:
         # response.json()이 실패하면 ValueError (또는 JSONDecodeError)가 발생합니다.
+        print(f"Error fetching weather: {type(e).__name__}")
         return {"status": 'error', "message": "날씨 API로부터 받은 데이터가 올바른 JSON 형식이 아닙니다."}
     except Exception as e:
-        return {"status": 'error', "message": f"알 수 없는 에러가 발생했습니다: {str(e)}"}
+        print(f"Error fetching weather: {type(e).__name__}")
+        return {"status": 'error', "message": "알 수 없는 에러가 발생했습니다."}
 
 # 시간표 요청 엔드포인트
 @app.post("/api/timetable")
