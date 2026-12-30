@@ -11,7 +11,9 @@ from typing import List, Dict, Any, Union
 from pydantic import BaseModel
 import json
 import re
-import daily_report
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from urllib.parse import unquote
 from typing import Dict, Optional, List
 
@@ -135,11 +137,54 @@ HEADERS = {
 }
 HUFS_DOMAIN = "https://www.hufs.ac.kr"
 
+# 응답 캐시 정책. s-maxage 는 CDN 에만 적용되고, max-age=0 으로 브라우저가 오래 들고 있지 않게 한다.
+CACHE_APP_NOTICES = "public, max-age=0, s-maxage=86400"  # 새로 배포하면 CDN 캐시가 비워진다
+CACHE_DATA = "public, max-age=0, s-maxage=1800, stale-while-revalidate=1800"
+CACHE_WEATHER = "public, max-age=0, s-maxage=600, stale-while-revalidate=600"
+CACHE_LIBRARY = "s-maxage=60, stale-while-revalidate=60"
+NO_STORE = "no-store"  # 실패한 응답
+
+# 학사일정은 거의 바뀌지 않으므로 인스턴스 메모리에 하루 보관한다.
+SCHEDULE_TTL_SECONDS = 24 * 60 * 60
+_schedule_cache: Dict[str, Any] = {"value": None, "expires_at": 0.0}
+_schedule_lock = threading.Lock()
+_schedule_inflight: Optional[Future] = None  # 지금 진행 중인 크롤링. 동시에 온 요청은 이 결과를 함께 쓴다
+
 # ===============================================================================
 # 2. 크롤링 함수
+# 실패하면 None 을 돌려준다. 페이지는 왔지만 읽을 내용이 하나도 없는 경우(점검·오류 페이지)도 실패다.
+# 방학처럼 학식이 없는 주는 식사 행의 menus 가 빈 목록으로 오며, 이것은 정상이다.
 # ===============================================================================
 
-def crawl_schedule() -> Dict[str, str]:
+def get_schedule() -> Optional[Dict[str, str]]:
+    """보관해 둔 학사일정을 돌려주고, 없거나 하루가 지났으면 새로 크롤링합니다."""
+    global _schedule_inflight
+    with _schedule_lock:
+        if _schedule_cache["value"] and time.time() < _schedule_cache["expires_at"]:
+            return dict(_schedule_cache["value"])
+        inflight = _schedule_inflight
+        is_owner = inflight is None
+        if is_owner:
+            inflight = _schedule_inflight = Future()
+
+    if not is_owner:
+        schedule = inflight.result()
+        return dict(schedule) if schedule else None
+
+    schedule = None
+    try:
+        schedule = crawl_schedule()
+    finally:
+        # 실패(None)하면 보관하지 않고 다음 요청에서 다시 시도한다
+        with _schedule_lock:
+            if schedule:
+                _schedule_cache["value"] = dict(schedule)
+                _schedule_cache["expires_at"] = time.time() + SCHEDULE_TTL_SECONDS
+            _schedule_inflight = None
+        inflight.set_result(schedule)
+    return schedule
+
+def crawl_schedule() -> Optional[Dict[str, str]]:
     """HUFS 웹사이트에서 학사일정을 크롤링합니다."""
     try:
         # 학사일정 페이지 URL로 직접 접속하도록 수정
@@ -155,12 +200,13 @@ def crawl_schedule() -> Dict[str, str]:
             raise ValueError("학사일정 콘텐츠 영역을 찾을 수 없습니다.")
         
         schedule_dates = _extract_schedule_dates(content_wrap.find_all('li'))
-        print("Crawled schedule:", schedule_dates)
+        if not schedule_dates:
+            raise ValueError("학사일정 날짜를 하나도 찾을 수 없습니다.")
         return schedule_dates
 
     except Exception as e:
         print("Error crawling schedule:", str(e))
-        return {}
+        return None
 
 def _extract_schedule_dates(items: List[Any]) -> Dict[str, str]:
     """학사일정 HTML 리스트에서 주요 일정(개강, 종강)의 날짜를 추출합니다."""
@@ -186,7 +232,7 @@ def _extract_schedule_dates(items: List[Any]) -> Dict[str, str]:
                 schedule_dates['second_end'] = last_date
     return schedule_dates
 
-def crawl_notices(url: str) -> List[Dict[str, str]]:
+def crawl_notices(url: str) -> Optional[List[Dict[str, str]]]:
     """HUFS 웹사이트에서 일반 또는 학사 공지사항을 크롤링합니다."""
     try:
         response = requests.get(url, headers=HEADERS, timeout=5)
@@ -213,15 +259,16 @@ def crawl_notices(url: str) -> List[Dict[str, str]]:
                 title += " (NEW)"
             
             notices.append({'date': date, 'title': title, 'link': HUFS_DOMAIN + link})
-        print("Crawled notices from", url, ":", notices)
+        # 공지 게시판이 비어 있을 일은 없으므로, 하나도 못 읽었으면 점검·오류 페이지로 본다
+        if not notices:
+            raise ValueError("공지사항 목록을 찾을 수 없습니다.")
         return notices
     except Exception as e:
         print("Error crawling notices from", url, ":", str(e))
-        return []
+        return None
 
-def _crawl_meals_by_campus(campus_path: str) -> List[Dict[str, Any]]:
+def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
     """HUFS 학식 API를 호출하여 이번 주 학식 메뉴를 가져옵니다."""
-    print(f"\n\n[!!!] Attempting to crawl meals for campus_path: {campus_path} [!!!]\n\n")
     try:
         kst = timezone(timedelta(hours=9))
         today = datetime.now(kst).date()
@@ -264,7 +311,6 @@ def _crawl_meals_by_campus(campus_path: str) -> List[Dict[str, Any]]:
             if not th or not tds: continue
 
             meal_time = th.get_text(strip=True)
-            print(f"\n[Debug] Processing meal time: '{meal_time}'")
             menus = []
             for td in tds:
                 pay_tag = td.find('p', class_='pay')
@@ -300,106 +346,72 @@ def _crawl_meals_by_campus(campus_path: str) -> List[Dict[str, Any]]:
                 # 서울캠퍼스 조식에서 "방학중에는"을 "방학"으로 처리
                 if campus_path == "1" and "조식" in meal_time and "방학중에는" in menu_name:
                     menu_name = "방학"
-                    print(f"  > [Seoul Campus Breakfast] Replaced '방학중에는' with '방학'")
-                
-                print(f"  > Found menu for one day: '{menu_name.strip()}'")
 
                 # 메뉴가 없는 경우 제외
                 if "등록된 메뉴가" in menu_name or not menu_name.strip():
-                    print(f"    - Skipping: Menu is empty or marked as not registered.")
                     continue
                 
                 menus.append({"name": menu_name, "price": price})
-                print(f"    - Success: Added to the list for '{meal_time}'.")
             
             meals.append({'time': meal_time, 'menus': menus})
-        print(f"Crawled meals for campus {campus_path}:", meals)
+        # 메뉴가 없는 주에도 "등록된 메뉴가 없습니다" 행은 온다. 식사 행이 없으면 점검·오류 페이지로 본다
+        if not meals:
+            raise ValueError("학식 표를 찾을 수 없습니다.")
         return meals
     except Exception as e:
         print(f"Error crawling meals for campus {campus_path}:", str(e))
-        return []
+        return None
 
-def crawl_meals() -> List[Dict[str, Any]]:
+def crawl_meals() -> Optional[List[Dict[str, Any]]]:
     """인문캠퍼스 학식 메뉴를 크롤링합니다."""
     return _crawl_meals_by_campus("1")
 
-def crawl_global_meals() -> List[Dict[str, Any]]:
+def crawl_global_meals() -> Optional[List[Dict[str, Any]]]:
     """글로벌캠퍼스 학식 메뉴를 크롤링합니다."""
     return _crawl_meals_by_campus("2")
-
-
-def _debug_print_meals(campus_label: str, meals: List[Dict[str, Any]]) -> None:
-    """학식 목록을 콘솔에 보기 좋게 출력합니다."""
-    print(f"\n--- Meal debug ({campus_label}) ---")
-    if not meals:
-        print("No meals found.")
-        return
-    for meal in meals:
-        print(f"[{meal.get('time')}]")
-        if not meal.get('menus'):
-            print("  - (empty)")
-            continue
-        for idx, item in enumerate(meal['menus'], start=1):
-            name = item.get('name', '').replace('\n', ' | ')
-            price = item.get('price', '')
-            print(f"  {idx}. {name} ({price})")
-    print("--- End meal debug ---\n")
-
-
 
 
 # ===============================================================================
 # 3. API 엔드포인트
 # ===============================================================================
 
-def _get_common_data():
-    """공통 데이터(학사일정, 공지사항)를 크롤링하고 정렬합니다."""
-    schedule = crawl_schedule()
-    general_notices = crawl_notices(url="https://www.hufs.ac.kr/hufs/11281/subview.do")
-    haksa_notices = crawl_notices(url="https://www.hufs.ac.kr/hufs/11282/subview.do")
+def _build_data_response(response: Response, crawl_campus_meals) -> Dict[str, Any]:
+    """학사일정·공지 2종·학식을 동시에 크롤링해 응답 본문을 만들고 캐시 헤더를 정합니다."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(get_schedule),
+            pool.submit(crawl_notices, "https://www.hufs.ac.kr/hufs/11281/subview.do"),
+            pool.submit(crawl_notices, "https://www.hufs.ac.kr/hufs/11282/subview.do"),
+            pool.submit(crawl_campus_meals),
+        ]
+        results = [future.result() for future in futures]
+    schedule, general_notices, haksa_notices, meals = results
+
+    # 하나라도 실패(None)했으면 빈 값이 CDN 에 남지 않게 한다
+    failed = any(result is None for result in results)
+    response.headers["Cache-Control"] = NO_STORE if failed else CACHE_DATA
 
     all_notices = sorted(
-        general_notices + haksa_notices,
+        (general_notices or []) + (haksa_notices or []),
         key=lambda x: x.get('date', '0000-00-00'),
         reverse=True
     )
-    return schedule, all_notices
+    return {
+        "schedule": schedule or {},
+        "notices": all_notices,
+        "meals": meals or [],
+        "timestamp": datetime.now().isoformat()
+    }
 
 @app.get("/api/data")
 def get_all_data(response: Response):
     """인문캠퍼스 데이터를 반환합니다."""
-    response.headers["Cache-Control"] = "public, s-maxage=60, stale-while-revalidate=60"
-    schedule, all_notices = _get_common_data()
-    meals = crawl_meals()
-    _debug_print_meals("Humanities", meals)
-
-    return {
-        "schedule": schedule,
-        "notices": all_notices,
-        "meals": meals,
-        "timestamp": datetime.now().isoformat()
-    }
+    return _build_data_response(response, crawl_meals)
 
 @app.get('/api/global/data')
 def get_global_data(response: Response):
     """글로벌캠퍼스 데이터를 반환합니다."""
-    response.headers["Cache-Control"] = "public, s-maxage=60, stale-while-revalidate=60"
-    schedule, all_notices = _get_common_data()
-    meals = crawl_global_meals()
-    _debug_print_meals("Global", meals)
-
-    data_to_return = {
-        "schedule": schedule,
-        "notices": all_notices,
-        "meals": meals,
-        "timestamp": datetime.now().isoformat()
-    }
-    
-    print("--- Crawled data for /api/global/data ---")
-    print(data_to_return)
-    print("------------------------------------------")
-    
-    return data_to_return
+    return _build_data_response(response, crawl_global_meals)
 
 
 @app.get("/api/library")
@@ -408,7 +420,8 @@ def get_library_seats(response: Response, campus: str = Query("SEOUL")): # 1. re
     # 캐시 시간 1분
     # s-maxage=60: 1분 동안은 저장된 거 보여줌 (학교 서버 보호)
     # stale-while-revalidate=60: 1분 지났으면 1분 더 옛날 거 보여주고 뒤에서 갱신
-    response.headers["Cache-Control"] = "s-maxage=60, stale-while-revalidate=60"
+    # 실패한 응답은 캐시하지 않도록, 성공을 확인한 뒤에만 이 값으로 바꾼다
+    response.headers["Cache-Control"] = NO_STORE
 
     config = LIBRARY_CONFIG.get(campus.upper(), LIBRARY_CONFIG['SEOUL'])
     url = f"https://lib.hufs.ac.kr/pyxis-api/{config['api_path']}/seat-rooms?smufMethodCode=PC&roomTypeId=2&branchGroupId={config['branch_group_id']}"
@@ -421,15 +434,20 @@ def get_library_seats(response: Response, campus: str = Query("SEOUL")): # 1. re
         data = response_data.json()
         data['campus'] = campus.upper()
 
+        # 도서관 서버가 오류를 JSON 본문으로 돌려주는 경우도 실패로 본다
+        if response_data.ok and data.get('success'):
+            response.headers["Cache-Control"] = CACHE_LIBRARY
         return data
 
     except Exception as e:
         return {"success" : False, "message": str(e)}
 
 @app.get("/api/weather")
-def get_weather(campus: str = Query("SEOUL")):
+def get_weather(response: Response, campus: str = Query("SEOUL")):
     """날씨 정보를 반환합니다."""
-    axis = CAMPUS_AXIS.get(campus, CAMPUS_AXIS['SEOUL'])
+    # 아래 오류 경로는 모두 200 으로 응답하므로, 성공을 확인한 뒤에만 캐시를 켠다
+    response.headers["Cache-Control"] = NO_STORE
+    axis = CAMPUS_AXIS.get(campus.upper(), CAMPUS_AXIS['SEOUL'])
     nx = axis['nx']
     ny = axis['ny']
 
@@ -475,9 +493,6 @@ def get_weather(campus: str = Query("SEOUL")):
         response_current = requests.get(url_current, params=params_current, timeout=15)
         response_current.raise_for_status()
 
-        # 디버깅: 실제 응답 텍스트 확인
-        print(f"[DEBUG] Current Weather API Raw Response: {response_current.text}")
-        
         data_current = response_current.json()
         
         # 응답 구조 검증
@@ -515,14 +530,7 @@ def get_weather(campus: str = Query("SEOUL")):
         response_forecast = requests.get(url_forecast, params=params_forecast, timeout=15)
         response_forecast.raise_for_status()
 
-        # 디버깅: 실제 응답 텍스트 확인
-        print(f"[DEBUG] Forecast API Raw Response: {response_forecast.text}")
-
         data_forecast = response_forecast.json()
-        
-        # 디버깅: 단기예보 API 파라미터 출력
-        print(f"[DEBUG] Forecast params - date: {forecast_date}, time: {forecast_time}")
-        print(f"[DEBUG] Forecast API response keys: {data_forecast.get('response', {}).get('body', {}).get('items', {})}")
         
         if 'response' in data_forecast and 'body' in data_forecast['response']:
             if 'items' in data_forecast['response']['body'] and 'item' in data_forecast['response']['body']['items']:
@@ -533,21 +541,13 @@ def get_weather(campus: str = Query("SEOUL")):
                     items_forecast = [items_forecast]
                 
                 # 단기예보 데이터 파싱
-                kst = timezone(timedelta(hours=9))
-                today = datetime.now(kst)
-                today_str = today.strftime('%Y%m%d')
-                tomorrow_str = (today + timedelta(days=1)).strftime('%Y%m%d')
-                
-                # forecast_time이 2300인 경우: 전날 23:00 발표분
-                # 이 경우 API의 fcstDate는 내일(tomorrow)을 가리킴
-                # 따라서 내일 날짜의 TMN/TMX가 실제로는 오늘의 최저/최고 기온
-                target_tmn_date = tomorrow_str if forecast_time == "2300" else today_str
-                target_tmx_date = tomorrow_str if forecast_time == "2300" else today_str
+                today_str = now.strftime('%Y%m%d')
+                tomorrow_str = (now + timedelta(days=1)).strftime('%Y%m%d')
                 
                 # SKY는 시간대별로 다르므로 최신 시간대 선택 (오늘 날짜 우선)
                 sky_time = '0000'
                 sky_date = ''
-                # TMN, TMX는 하루에 한 번만 제공되므로 첫 번째 값 사용
+                # 전날 23:00 발표분에는 오늘과 그 이후 날짜의 TMN, TMX 가 하루에 하나씩 들어 있다
                 tmn_found = False
                 tmx_found = False
                 
@@ -572,23 +572,18 @@ def get_weather(campus: str = Query("SEOUL")):
                                     sky_time = fcst_time
                                     sky_date = fcst_date
                     elif category == 'TMN': # 최저기온
-                        # target_tmn_date와 일치하는 TMN 찾기
-                        if fcst_date == target_tmn_date and not tmn_found:
+                        if fcst_date == today_str and not tmn_found:
                             result['tmn'] = item['fcstValue']
                             tmn_found = True
                     elif category == 'TMX': # 최고기온
-                        # target_tmx_date와 일치하는 TMX 찾기
-                        if fcst_date == target_tmx_date and not tmx_found:
+                        if fcst_date == today_str and not tmx_found:
                             result['tmx'] = item['fcstValue']
                             tmx_found = True
-                
-                # 디버깅 로그
-                print(f"[DEBUG] forecast_time={forecast_time}, target_tmn_date={target_tmn_date}, target_tmx_date={target_tmx_date}")
-                if not tmn_found:
-                    print(f"[DEBUG] TMN not found")
-                if not tmx_found:
-                    print(f"[DEBUG] TMX not found. Available candidates: {tmx_candidates}")
-        
+
+        # 현재·최저·최고 기온 중 하나라도 빠진 응답은 캐시하지 않는다
+        if all(str(result[key]).strip() not in ("", "-", "None") for key in ("temp", "tmn", "tmx")):
+            response.headers["Cache-Control"] = CACHE_WEATHER
+
         return {
             "status": "success",
             "campus": campus,
@@ -597,13 +592,16 @@ def get_weather(campus: str = Query("SEOUL")):
             "data": result
         }
 
-    except requests.exceptions.HTTPError as http_err:
-        return {"status": 'error', "message": f"날씨 API 서버 에러가 발생했습니다: {http_err}"}
-    except ValueError:
+    except requests.exceptions.HTTPError as e:
+        print(f"Error fetching weather: {type(e).__name__} (status {e.response.status_code})")
+        return {"status": 'error', "message": "날씨 API 서버 에러가 발생했습니다."}
+    except ValueError as e:
         # response.json()이 실패하면 ValueError (또는 JSONDecodeError)가 발생합니다.
+        print(f"Error fetching weather: {type(e).__name__}")
         return {"status": 'error', "message": "날씨 API로부터 받은 데이터가 올바른 JSON 형식이 아닙니다."}
     except Exception as e:
-        return {"status": 'error', "message": f"알 수 없는 에러가 발생했습니다: {str(e)}"}
+        print(f"Error fetching weather: {type(e).__name__}")
+        return {"status": 'error', "message": "알 수 없는 에러가 발생했습니다."}
 
 # 시간표 요청 엔드포인트
 @app.post("/api/timetable")
@@ -674,7 +672,7 @@ async def search_timetable(req: SearchRequest):
 @app.get("/api/app-notices")
 def get_app_notices(response: Response):
     """앱 자체 공지사항을 반환합니다. id 내림차순(최신순)으로 정렬."""
-    response.headers["Cache-Control"] = "public, s-maxage=300, stale-while-revalidate=300"
+    response.headers["Cache-Control"] = CACHE_APP_NOTICES
     notices_path = os.path.join(os.path.dirname(__file__), "app_notices.json")
     with open(notices_path, "r", encoding="utf-8") as f:
         notices = json.load(f)
@@ -763,6 +761,9 @@ def cron_daily_report(authorization: Optional[str] = Header(default=None)):
     secret = os.getenv("CRON_SECRET")
     if not secret or authorization != f"Bearer {secret}":
         raise HTTPException(status_code=401, detail="unauthorized")
+
+    # google-auth 등 무거운 의존성을 끌고 오므로, 다른 엔드포인트의 콜드 스타트를 위해 여기서만 import 한다
+    import daily_report
     try:
         return daily_report.run()
     except daily_report.ReportConfigError as e:
