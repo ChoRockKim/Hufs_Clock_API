@@ -1,0 +1,584 @@
+openapi: 3.1.0
+info:
+  title: HUFS 종강시계 API
+  version: 1.0.0
+  description: |
+    HUFS 종강시계 크롬 확장이 쓰는 API입니다. 학교 홈페이지, 도서관, 기상청의 데이터를 모아 줍니다.
+
+    - 시각과 날짜의 기준은 한국 시간(KST)입니다.
+    - 정상 응답은 Vercel CDN에 캐시되고, 실패한 응답은 `no-store`입니다. 캐시 시간은 경로마다 적었습니다.
+    - **200이어도 실패일 수 있습니다.** `/api/data`와 `/api/global/data`는 못 가져온 항목을 빈 값으로 주고,
+      `/api/weather`는 `status`, `/api/library`는 `success`로 성공 여부를 알려 줍니다.
+servers:
+  - url: https://hufs-clock-api.vercel.app
+    description: 운영
+  - url: http://127.0.0.1:8000
+    description: 로컬 (`uv run uvicorn index:app --port 8000`)
+tags:
+  - name: 학교 정보
+    description: 학사일정, 공지, 학식
+  - name: 시간표
+  - name: 도서관·날씨
+  - name: 앱
+  - name: 내부용
+    description: 확장이 직접 부르지 않습니다.
+
+paths:
+  /:
+    get:
+      tags: [앱]
+      operationId: getRoot
+      summary: 서버 상태 확인
+      responses:
+        '200':
+          description: 서버가 동작 중
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                properties:
+                  message: { type: string }
+              example: { message: HUFS Clock API is running. }
+
+  /api/data:
+    get:
+      tags: [학교 정보]
+      operationId: getSeoulData
+      summary: 서울캠퍼스 학사일정·공지·학식
+      description: |
+        학교 홈페이지를 크롤링한 결과입니다. CDN에 30분 캐시됩니다.
+        일부를 가져오지 못해도 200이며, 그 항목만 빈 값(`{}` 또는 `[]`)이고 응답은 캐시되지 않습니다.
+        `faculty_meals`는 예외로, 가져오지 못해도 캐시에 영향을 주지 않습니다.
+      responses:
+        '200':
+          $ref: '#/components/responses/SeoulSchoolData'
+
+  /api/global/data:
+    get:
+      tags: [학교 정보]
+      operationId: getGlobalData
+      summary: 글로벌캠퍼스 학사일정·공지·학식
+      description: 형식과 캐시는 `/api/data`와 같고 학식만 글로벌캠퍼스 것입니다. `faculty_meals`는 없습니다.
+      responses:
+        '200':
+          $ref: '#/components/responses/SchoolData'
+
+  /api/library:
+    get:
+      tags: [도서관·날씨]
+      operationId: getLibrarySeats
+      summary: 도서관 열람실 좌석
+      description: |
+        도서관 서버의 응답에 `campus`를 더해 그대로 전달합니다. CDN에 1분 캐시됩니다.
+        실패해도 200이며 `success`가 `false`입니다.
+      parameters:
+        - $ref: '#/components/parameters/CampusName'
+      responses:
+        '200':
+          description: 좌석 정보 또는 실패 안내
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/LibrarySeats'
+                  - $ref: '#/components/schemas/LibraryError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/weather:
+    get:
+      tags: [도서관·날씨]
+      operationId: getWeather
+      summary: 캠퍼스 날씨
+      description: |
+        기상청 초단기실황과 단기예보를 합친 결과입니다. CDN에 10분 캐시됩니다.
+        실패해도 200이며 `status`가 `error`입니다. 현재·최저·최고 기온 중 하나라도 없으면 캐시되지 않습니다.
+      parameters:
+        - $ref: '#/components/parameters/CampusName'
+      responses:
+        '200':
+          description: 날씨 또는 실패 안내
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/WeatherSuccess'
+                  - $ref: '#/components/schemas/WeatherError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/timetable:
+    post:
+      tags: [시간표]
+      operationId: searchTimetable
+      summary: 개설 강의 검색
+      description: |
+        학교 종합정보시스템에서 강의를 찾습니다. 캐시하지 않습니다.
+        결과가 없으면 보통 `[]`입니다. `year`에는 제한이 없습니다(구버전 확장은 2021년까지 고릅니다).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TimetableSearchRequest'
+            example:
+              year: '2026'
+              semester: '1'
+              campus: H1
+              dept_code: A4AB2
+              gubun: '1'
+              keyword: ''
+              professor: ''
+              days: {}
+              times: {}
+      responses:
+        '200':
+          description: 강의 목록
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Course' }
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '500':
+          description: 학교 서버와 통신하지 못함
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /api/timetable/depts:
+    get:
+      tags: [시간표]
+      operationId: getTimetableDepts
+      summary: 학과·교양·기초 영역 목록
+      description: |
+        `/api/timetable`의 `dept_code`에 쓸 코드 목록입니다.
+        세 목록이 모두 있으면 CDN에 하루, 하나라도 비었거나 "전체"만 있으면 1시간 캐시됩니다.
+        아직 공개되지 않은 학기는 오류가 아니라 200과 빈 배열로 옵니다.
+
+        CDN은 쿼리 문자열로 캐시를 나누므로 항상 `year`, `semester`, `campus` 순서로, 이 셋만 보내세요.
+        같은 파라미터를 두 번 보내면 400입니다.
+      parameters:
+        - name: year
+          in: query
+          required: true
+          description: 올해(KST) 기준 2년 전부터 내년까지. `02026`이나 `2026.0` 같은 표기는 거절합니다.
+          schema: { type: string, pattern: '^\d{4}$' }
+          example: '2027'
+        - name: semester
+          in: query
+          required: true
+          description: 1=1학기, 2=여름학기, 3=2학기, 4=겨울학기
+          schema: { type: string, enum: ['1', '2', '3', '4'] }
+          example: '1'
+        - name: campus
+          in: query
+          required: true
+          description: H1=서울, H2=글로벌
+          schema: { $ref: '#/components/schemas/CampusCode' }
+          example: H1
+      responses:
+        '200':
+          description: 영역별 목록
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TimetableDepts' }
+        '400':
+          description: 허용되지 않은 값이거나 중복된 파라미터
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { detail: 허용되지 않은 연도입니다. }
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '502':
+          description: 학교 서버에서 세 목록 중 하나라도 가져오지 못함. 캐시되지 않습니다.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { detail: 학교 서버에서 학과 목록을 가져오지 못했습니다. }
+
+  /api/app-notices:
+    get:
+      tags: [앱]
+      operationId: getAppNotices
+      summary: 앱 자체 공지사항
+      description: |
+        `app_notices.json`의 내용을 최신순(`id` 내림차순)으로 줍니다. CDN에 하루 캐시되고, 새로 배포하면 바로 바뀝니다.
+        확장은 마지막으로 본 `id`보다 큰 공지가 있으면 알림을 띄웁니다.
+      responses:
+        '200':
+          description: 공지 목록
+          headers:
+            Cache-Control: { $ref: '#/components/headers/CacheControl' }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AppNotice' }
+
+  /api/track:
+    post:
+      tags: [앱]
+      operationId: trackEvents
+      summary: 사용 통계 이벤트 전송
+      description: |
+        이벤트를 검사한 뒤 Google Analytics 4로 전달합니다. 전달에 실패해도 204입니다.
+        이벤트는 앞에서부터 25개, 이벤트마다 `params`는 10개까지만 쓰고, 문자열 값은 100자로 자릅니다.
+        목록에 없는 이벤트 이름과 형식이 맞지 않는 `params` 키는 오류 없이 버립니다.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TrackRequest' }
+      responses:
+        '204':
+          description: 받음
+        '400':
+          description: '`client_id` 형식이 맞지 않음'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422':
+          $ref: '#/components/responses/ValidationError'
+
+  /api/cron/daily-report:
+    get:
+      tags: [내부용]
+      operationId: runDailyReport
+      summary: 일일 사용 통계 리포트를 Slack으로 전송
+      description: Vercel Cron이 매일 23:00(KST)에 부릅니다. 부르면 실제로 Slack 메시지가 나갑니다.
+      security:
+        - cronSecret: []
+      responses:
+        '200':
+          description: 전송함
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [date, users_today]
+                properties:
+                  date: { type: string, description: 리포트 날짜 }
+                  users_today: { type: integer, description: 오늘 사용자 수 }
+        '401':
+          description: 인증 실패
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '500':
+          description: 서버 설정 누락
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502':
+          description: 외부 API 오류
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    cronSecret:
+      type: http
+      scheme: bearer
+      description: 서버 환경변수 `CRON_SECRET`
+
+  parameters:
+    CampusName:
+      name: campus
+      in: query
+      required: false
+      description: '`SEOUL` 또는 `GLOBAL`. 대소문자를 가리지 않으며, 다른 값이 오면 서울 데이터를 줍니다.'
+      schema: { type: string, default: SEOUL, examples: [SEOUL, GLOBAL] }
+
+  headers:
+    CacheControl:
+      description: 정상 응답이면 CDN 캐시 시간, 실패하면 `no-store`. CDN이 `s-maxage`를 지우고 전달합니다.
+      schema: { type: string }
+
+  responses:
+    SchoolData:
+      description: 학사일정, 공지, 이번 주 학식
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SchoolData' }
+    SeoulSchoolData:
+      description: 학사일정, 공지, 이번 주 학식과 교수회관 석식
+      headers:
+        Cache-Control: { $ref: '#/components/headers/CacheControl' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SeoulSchoolData' }
+    ValidationError:
+      description: 필수 값이 빠졌거나 타입이 맞지 않음
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ValidationError' }
+
+  schemas:
+    CampusCode:
+      type: string
+      enum: [H1, H2]
+      description: H1=서울, H2=글로벌
+
+    SchoolData:
+      type: object
+      required: [schedule, notices, meals, timestamp]
+      properties:
+        schedule: { $ref: '#/components/schemas/Schedule' }
+        notices:
+          type: array
+          description: 일반 공지와 학사 공지를 합쳐 최신순으로 정렬. 각각 최대 10개
+          items: { $ref: '#/components/schemas/SchoolNotice' }
+        meals:
+          type: array
+          description: 이번 주 학식. 가져오지 못하면 `[]`
+          items: { $ref: '#/components/schemas/Meal' }
+        timestamp:
+          type: string
+          description: 응답을 만든 시각. 운영에서는 **UTC이고 시간대 표시가 없습니다.**
+          example: '2026-12-30T14:17:43.104206'
+
+    SeoulSchoolData:
+      allOf:
+        - $ref: '#/components/schemas/SchoolData'
+        - type: object
+          required: [faculty_meals]
+          properties:
+            faculty_meals:
+              type: array
+              description: |
+                이번 주 교수회관 석식. 석식만 있고 중식은 없습니다.
+                이번 주 석식이 없거나 가져오지 못하면 `[]`입니다.
+                `menus`는 월~토 6칸이고, 이름은 대표 메뉴만 담습니다(반찬은 없습니다).
+              items: { $ref: '#/components/schemas/Meal' }
+
+    Schedule:
+      type: object
+      description: |
+        학기 시작일과 종강일(`MM.DD`, 연도 없음). 가져오지 못하면 `{}`이고, 일부 날짜만 없을 수도 있습니다.
+      properties:
+        first_start: { type: string, description: 1학기 개강, example: '03.03' }
+        first_end: { type: string, description: 1학기 종강, example: '06.22' }
+        second_start: { type: string, description: 2학기 개강, example: '09.01' }
+        second_end: { type: string, description: 2학기 종강, example: '12.21' }
+
+    SchoolNotice:
+      type: object
+      required: [date, title, link]
+      properties:
+        date: { type: string, example: 2026.12.29 }
+        title: { type: string, description: '새 글이면 끝에 ` (NEW)`가 붙습니다.' }
+        link: { type: string, format: uri }
+
+    Meal:
+      type: object
+      required: [time, menus]
+      properties:
+        time: { type: string, description: 식사 이름과 시간, example: '중식(1)(11:00~14:30)' }
+        menus:
+          type: array
+          description: 월요일부터 토요일까지 항상 6칸(`menus[0]`=월, `menus[5]`=토). 주는 일요일에 바뀝니다.
+          minItems: 6
+          maxItems: 6
+          items: { $ref: '#/components/schemas/Menu' }
+
+    Menu:
+      type: object
+      description: 메뉴가 없는 날은 `name`과 `price`가 모두 빈 문자열입니다.
+      required: [name, price]
+      properties:
+        name: { type: string, description: '여러 메뉴는 줄바꿈으로 나뉩니다. `신정`, `운영없음`처럼 안내 문구가 올 수도 있습니다.', example: 김치알밥 }
+        price: { type: string, example: '4,000원' }
+
+    LibrarySeats:
+      type: object
+      required: [success, campus, data]
+      properties:
+        success: { type: boolean, const: true }
+        code: { type: string }
+        message: { type: string }
+        campus: { type: string, description: 요청한 값을 대문자로 바꾼 것 }
+        data:
+          type: object
+          required: [totalCount, list]
+          properties:
+            totalCount: { type: integer }
+            list:
+              type: array
+              items: { $ref: '#/components/schemas/ReadingRoom' }
+
+    ReadingRoom:
+      type: object
+      description: 도서관 서버가 주는 열람실 정보. 이 API가 형식을 보장하지 않습니다.
+      required: [id, name, seats]
+      properties:
+        id: { type: integer }
+        name: { type: string, example: 1열람실 }
+        floor: { type: integer }
+        isChargeable: { type: boolean }
+        unableMessage: { type: [string, 'null'], description: 이용할 수 없을 때의 안내 }
+        waitRoomGroup: {}
+        roomType: { type: object }
+        branch: { type: object }
+        seats:
+          type: object
+          required: [total, occupied, available]
+          properties:
+            total: { type: integer }
+            occupied: { type: integer }
+            waiting: { type: integer }
+            available: { type: integer }
+            unavailable: { type: integer }
+
+    LibraryError:
+      type: object
+      required: [success, message]
+      properties:
+        success: { type: boolean, const: false }
+        message: { type: string }
+
+    WeatherSuccess:
+      type: object
+      required: [status, campus, checkTime, forecastTime, data]
+      properties:
+        status: { type: string, const: success }
+        campus: { type: string, description: 요청한 값 그대로 }
+        checkTime: { type: string, description: 실황 기준 시각(`YYYYMMDD HH`), example: 20261230 20 }
+        forecastTime: { type: string, description: 예보 발표 시각(`YYYYMMDD HH`), example: 20261229 23 }
+        data:
+          type: object
+          description: 값이 없으면 `-`입니다.
+          required: [temp, humidity, rainType, sky, tmn, tmx]
+          properties:
+            temp: { type: string, description: 현재 기온(℃), example: '3.7' }
+            humidity: { type: string, description: 습도(%), example: '52' }
+            rainType: { type: string, description: 기상청 강수형태(PTY) 코드. 0=없음, example: '0' }
+            sky: { type: string, description: 기상청 하늘상태(SKY) 코드. 1=맑음 3=구름많음 4=흐림, example: '3' }
+            tmn: { type: string, description: 오늘 최저기온(℃), example: '-6.0' }
+            tmx: { type: string, description: 오늘 최고기온(℃), example: '5.0' }
+
+    WeatherError:
+      type: object
+      required: [status, message]
+      properties:
+        status: { type: string, const: error }
+        message: { type: string }
+
+    TimetableSearchRequest:
+      type: object
+      required: [year, semester, campus, dept_code, gubun]
+      properties:
+        year: { type: [string, integer], example: '2026' }
+        semester: { type: [string, integer], description: 1=1학기 2=여름학기 3=2학기 4=겨울학기, example: '1' }
+        campus: { type: string, description: H1=서울 H2=글로벌, example: H1 }
+        dept_code: { type: string, description: '`/api/timetable/depts`의 `code`. 교양 전체는 `3%`, 기초 전체는 `7%`', example: A4AB2 }
+        gubun: { type: string, description: 1=전공 2=교양 3=기초, example: '1' }
+        keyword: { type: string, default: '', description: 과목명 검색어 }
+        professor: { type: string, default: '', description: 교수명 검색어 }
+        pf: { type: string, default: '%', description: '`%`=전체, `1`=P/F 과목만' }
+        days:
+          type: [object, 'null']
+          description: 요일 조건. 고른 것만 `Y`로 보냅니다. d1=월 … d6=토
+          additionalProperties: { type: string }
+          example: { d1: Y }
+        times:
+          type: [object, 'null']
+          description: 교시 조건. 고른 것만 `Y`로 보냅니다. t1=1교시 … t12=12교시
+          additionalProperties: { type: string }
+          example: { t3: Y }
+
+    Course:
+      type: object
+      required: [c_id, c_name, professor, time, area, credit, capacity, note, grade]
+      properties:
+        c_id: { type: string, description: 학수번호, example: X00124101 }
+        c_name: { type: string, description: 과목명, example: College English 1 }
+        professor: { type: string, description: 담당교수 }
+        time: { type: string, description: 강의시간과 강의실, example: 월 2 (0411) 목 5 6 (0509) }
+        area: { type: string, description: 이수구분, example: 대학외국어 }
+        credit: { type: string, description: 학점, example: '3' }
+        capacity: { type: string, description: '`신청 인원/정원`. 정원이 없으면 `0/`처럼 옵니다.', example: 30/30 }
+        note: { type: string, description: 비고 }
+        grade: { type: string, description: 학년, example: '1' }
+
+    TimetableDepts:
+      type: object
+      required: [major, liberal, basic]
+      properties:
+        major: { type: array, description: 전공(`gubun` 1), items: { $ref: '#/components/schemas/Dept' } }
+        liberal: { type: array, description: 교양(`gubun` 2), items: { $ref: '#/components/schemas/Dept' } }
+        basic: { type: array, description: 기초(`gubun` 3), items: { $ref: '#/components/schemas/Dept' } }
+
+    Dept:
+      type: object
+      required: [name, code]
+      properties:
+        name: { type: string, example: 태국학과 }
+        code: { type: string, example: 72D }
+
+    AppNotice:
+      type: object
+      required: [id, message]
+      properties:
+        id: { type: integer }
+        message: { type: string }
+
+    TrackRequest:
+      type: object
+      required: [client_id, events]
+      properties:
+        client_id: { type: string, pattern: '^[A-Za-z0-9.-]{8,64}$' }
+        session_id: { type: [integer, 'null'] }
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/TrackEvent' }
+
+    TrackEvent:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          description: |
+            받는 이름: newtab_open, subpage_view, campus_select_first, campus_change, bg_change, bookmark_click,
+            bookmark_add, bookmark_remove, bookmark_pin, bookmark_count_change, notice_click, library_click,
+            random_menu, timetable_search, timetable_search_open, course_add, course_remove, syllabus_open,
+            feedback_submit, dev_intro_open, dev_notice_open, meal_open, setting_open
+          example: newtab_open
+        params:
+          type: object
+          default: {}
+          description: '키는 `^[a-z][a-z0-9_]{0,39}$` 형식'
+          additionalProperties: { type: [string, integer, number, boolean] }
+
+    Error:
+      type: object
+      required: [detail]
+      properties:
+        detail: { type: string }
+
+    ValidationError:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: array
+          items:
+            type: object
+            required: [loc, msg, type]
+            properties:
+              loc: { type: array, items: { type: [string, integer] } }
+              msg: { type: string }
+              type: { type: string }
