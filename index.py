@@ -1051,7 +1051,9 @@ def cron_daily_report(authorization: Optional[str] = Header(default=None)):
         return daily_report.run()
     except daily_report.ReportConfigError as e:
         raise HTTPException(status_code=500, detail=f"설정 누락: {e}")
-    except requests.RequestException as e:
+    except (requests.RequestException, daily_report.GoogleAuthError) as e:
+        # 메시지에는 웹훅 주소 같은 비밀값이 들어갈 수 있어 오류 종류만 남긴다
+        print(f"[daily-report] 전송 실패: {type(e).__name__}")
         raise HTTPException(status_code=502, detail=f"외부 API 오류: {type(e).__name__}")
 
 @app.get("/")

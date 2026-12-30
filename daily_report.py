@@ -9,21 +9,33 @@ Vercel Cron(매일 14:00 UTC = 23:00 KST)이 /api/cron/daily-report 를 호출�
 - GA_SERVICE_ACCOUNT_KEY  : 서비스 계정 JSON 키 전체 (GA 속성에 '뷰어'로 추가돼 있어야 함)
 - SLACK_WEBHOOK_URL       : 리포트를 받을 채널의 Incoming Webhook
 
+GA가 느리거나 잠깐 실패하면 다시 시도하고, 캠퍼스 비율·인기 바로가기는 끝내 실패해도 빼고 보낸다.
+낮 12시 전에 실행하면 전날 리포트를 만든다 (23시 전송이 실패해 자정을 넘겨 다시 보낼 때를 위한 것).
+
 참고: GA4는 당일 데이터를 몇 시간 늦게 반영할 수 있어서 '오늘' 숫자는 실제보다 조금 적게 나올 수 있다.
 """
 
 import json
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
 
 import requests
+from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request as GoogleAuthRequest
 from google.oauth2 import service_account
 
 GA_DATA_API = "https://analyticsdata.googleapis.com/v1beta/properties/{pid}:runReport"
 GA_SCOPE = "https://www.googleapis.com/auth/analytics.readonly"
 KST = timezone(timedelta(hours=9))
+
+# GA 조회 한 번의 제한 시간과 시도 횟수. 모두 최악이어도 Vercel 함수 제한(300초) 안에 끝나야 한다
+GA_TIMEOUT = 15
+GA_ATTEMPTS = 3
+GA_OPTIONAL_ATTEMPTS = 2
+GA_RETRY_WAIT = 1
+GA_RETRY_STATUS = {429, 500, 502, 503, 504}
 
 # 통계 수집 시작일 (확장 프로그램 2.2.2 공개일) — '전체' 기간의 시작
 TRACKING_START = "2026-12-01"
@@ -76,18 +88,28 @@ def _access_token() -> str:
     return creds.token
 
 
-def _run_report(token: str, body: dict) -> dict:
+def _run_report(token: str, body: dict, attempts: Optional[int] = None) -> dict:
+    """runReport를 호출한다. 조회만 하므로 시간 초과·연결 실패·일시적 오류는 다시 시도해도 안전하다."""
     pid = os.getenv("GA_PROPERTY_ID")
     if not pid:
         raise ReportConfigError("GA_PROPERTY_ID 없음")
-    res = requests.post(
-        GA_DATA_API.format(pid=pid.strip()),
-        headers={"Authorization": f"Bearer {token}"},
-        json=body,
-        timeout=15,
-    )
-    res.raise_for_status()
-    return res.json()
+    attempts = attempts or GA_ATTEMPTS
+    for attempt in range(1, attempts + 1):
+        try:
+            res = requests.post(
+                GA_DATA_API.format(pid=pid.strip()),
+                headers={"Authorization": f"Bearer {token}"},
+                json=body,
+                timeout=GA_TIMEOUT,
+            )
+            res.raise_for_status()
+            return res.json()
+        except requests.RequestException as e:
+            status = e.response.status_code if e.response is not None else None
+            print(f"[daily-report] GA 조회 실패 {attempt}/{attempts}: {type(e).__name__} {status or ''}")
+            if attempt == attempts or (status is not None and status not in GA_RETRY_STATUS):
+                raise
+            time.sleep(GA_RETRY_WAIT * attempt)
 
 
 def _rows(report: dict) -> List[dict]:
@@ -176,7 +198,7 @@ def collect(today: datetime) -> dict:
     })):
         week_users[r["dims"][0]] = int(r["metrics"][0])
 
-    # 5) 캠퍼스 비율(30일) / 인기 바로가기(7일) — 맞춤 측정기준 미등록이면 건너뜀
+    # 5) 캠퍼스 비율(30일) / 인기 바로가기(7일) — 실패하면(맞춤 측정기준 미등록, GA 지연 등) 건너뜀
     campus = _optional_breakdown(token, ranges[2], "campus", "newtab_open")
     links = _optional_breakdown(token, ranges[1], "link_name", "bookmark_click", limit=5)
 
@@ -203,8 +225,8 @@ def _optional_breakdown(token, date_range, param, event_name, limit=10) -> Optio
             "dimensionFilter": _event_filter(event_name),
             "orderBys": [{"metric": {"metricName": "totalUsers"}, "desc": True}],
             "limit": limit,
-        }))
-    except requests.HTTPError:
+        }, attempts=GA_OPTIONAL_ATTEMPTS))
+    except requests.RequestException:
         return None
     return [
         (r["dims"][0], int(r["metrics"][0]))
@@ -349,9 +371,11 @@ def send_to_slack(message: dict) -> None:
 
 
 def run(today: Optional[datetime] = None) -> dict:
-    """리포트를 만들어 Slack으로 보낸다. today 기본값은 KST 기준 오늘."""
+    """리포트를 만들어 Slack으로 보낸다. today 기본값은 KST 기준 오늘(낮 12시 전이면 전날)."""
     if today is None:
         today = datetime.now(KST)
+        if today.hour < 12:
+            today -= timedelta(days=1)
     data = collect(today)
     message = build_message(data)
     send_to_slack(message)
