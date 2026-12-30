@@ -670,6 +670,30 @@ def test_a1_timetable_depts_single_dict_data_normalized(client, net, set_now):
     assert res.json()["liberal"] == [{"name": "미네르바교양", "code": "31"}]
 
 
+def test_a1_timetable_depts_all_allowed_combinations(client, net, set_now):
+    # When: 허용된 연도(2024~2027) × 네 학기(1~4) × 두 캠퍼스(H1, H2) 조합 32건을 모두 요청한다.
+    # Then: 32건 모두 200이고, 학교로 나간 요청 3벌에 해당 year·semester·campus 값이 그대로 담긴다.
+    # How: 시각을 2026-12-30 KST로 고정하고 32개 조합을 순회하며 GET /api/timetable/depts를 호출해
+    #      응답 상태 코드와 각 요청의 ledg_year, ledg_sessn, campus를 검증한다.
+    set_now(NOON)
+    route_wis_depts(net)
+
+    for year in ("2024", "2025", "2026", "2027"):
+        for semester in ("1", "2", "3", "4"):
+            for campus in ("H1", "H2"):
+                net.requests.clear()
+                res = client.get(
+                    "/api/timetable/depts",
+                    params={"year": year, "semester": semester, "campus": campus},
+                )
+                assert res.status_code == 200
+                assert len(net.requests) == 3
+                for req in net.requests:
+                    assert req["data"]["ledg_year"] == year
+                    assert req["data"]["ledg_sessn"] == semester
+                    assert req["data"]["campus"] == campus
+
+
 # -------------------------------------------------------------------------------
 # A2. 셋 중 하나라도 실패·비정상 응답이면 502 + no-store + 고정 문구
 # -------------------------------------------------------------------------------
@@ -677,33 +701,75 @@ def test_a1_timetable_depts_single_dict_data_normalized(client, net, set_now):
 def _dept_failure_payload(group, kind):
     name_key = "hakkwaName1" if group == "major" else "fieldName2"
     code_key = "hakkwaCode1" if group == "major" else "fieldCode2"
+    valid_item = {name_key: "영어학과", code_key: "A4AB2"}
+    valid_single = {"dataCount": 1, "data": [valid_item]}
     if kind == "connection_error":
         return requests.ConnectionError("SECRET_CONN_ERR")
     if kind == "timeout":
         return requests.Timeout("SECRET_TIMEOUT_ERR")
     if kind == "http_500":
         return fake_response("SECRET_HTTP_500", 500)
+    if kind == "http_400_valid_json":
+        return fake_response(wis_encoded(valid_single), 400)
+    if kind == "http_500_valid_json":
+        return fake_response(wis_encoded(valid_single), 500)
     if kind == "not_json":
-        return "<html>점검 중</html>"
+        return "<html>SECRET_HTML 점검 중</html>"
     if kind == "non_dict_json":
         return wis_encoded(["unexpected"])
     if kind == "missing_data_count":
-        return wis_encoded({"data": [{name_key: "영어학과", code_key: "A4AB2"}]})
+        return wis_encoded({"data": [valid_item]})
+    if kind == "bool_true_data_count":
+        return wis_encoded({"dataCount": True, "data": [valid_item]})
+    if kind == "bool_false_data_count":
+        return wis_encoded({"dataCount": False})
+    if kind == "negative_data_count":
+        return wis_encoded({"dataCount": -1, "data": []})
+    if kind == "str_data_count":
+        return wis_encoded({"dataCount": "1", "data": [valid_item]})
+    if kind == "zero_count_with_items":
+        return wis_encoded({"dataCount": 0, "data": [valid_item]})
+    if kind == "zero_count_with_dict":
+        return wis_encoded({"dataCount": 0, "data": valid_item})
     if kind == "nonzero_empty_list":
         return wis_encoded({"dataCount": 1, "data": []})
     if kind == "nonzero_null_data":
         return wis_encoded({"dataCount": 1, "data": None})
     if kind == "nonzero_missing_data":
         return wis_encoded({"dataCount": 1})
+    if kind == "count_mismatch_fewer":
+        return wis_encoded({"dataCount": 2, "data": [valid_item]})
+    if kind == "count_mismatch_more":
+        return wis_encoded({"dataCount": 1, "data": [valid_item, valid_item]})
+    if kind == "count_mismatch_dict":
+        return wis_encoded({"dataCount": 2, "data": valid_item})
+    if kind == "non_dict_item":
+        return wis_encoded({"dataCount": 1, "data": ["bad"]})
+    if kind == "null_item":
+        return wis_encoded({"dataCount": 1, "data": [None]})
     if kind == "missing_name":
         return wis_encoded({"dataCount": 1, "data": [{code_key: "A4AB2"}]})
     if kind == "missing_code":
         return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과"}]})
     if kind == "blank_name":
         return wis_encoded({"dataCount": 1, "data": [{name_key: "", code_key: "A4AB2"}]})
+    if kind == "whitespace_name":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "   ", code_key: "A4AB2"}]})
+    if kind == "empty_code":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: ""}]})
     if kind == "blank_code":
         return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: "   "}]})
     raise ValueError(kind)
+
+
+DEPT_FAILURE_EXPECTED_LOG = {
+    "connection_error": "ConnectionError",
+    "timeout": "Timeout",
+    "http_500": "HTTPError",
+    "http_400_valid_json": "HTTPError",
+    "http_500_valid_json": "HTTPError",
+    "not_json": "JSONDecodeError",
+}
 
 
 @pytest.mark.parametrize("group", ["major", "liberal", "basic"])
@@ -711,54 +777,90 @@ def _dept_failure_payload(group, kind):
     "connection_error",
     "timeout",
     "http_500",
+    "http_400_valid_json",
+    "http_500_valid_json",
     "not_json",
     "non_dict_json",
     "missing_data_count",
+    "bool_true_data_count",
+    "bool_false_data_count",
+    "negative_data_count",
+    "str_data_count",
+    "zero_count_with_items",
+    "zero_count_with_dict",
     "nonzero_empty_list",
     "nonzero_null_data",
     "nonzero_missing_data",
+    "count_mismatch_fewer",
+    "count_mismatch_more",
+    "count_mismatch_dict",
+    "non_dict_item",
+    "null_item",
     "missing_name",
     "missing_code",
     "blank_name",
+    "whitespace_name",
+    "empty_code",
     "blank_code",
 ])
-def test_a2_timetable_depts_failure_returns_502_no_store(client, net, set_now, group, failure_kind):
+def test_a2_timetable_depts_failure_returns_502_no_store(
+    client, net, set_now, capsys, group, failure_kind
+):
     # When: major, liberal, basic 중 하나라도 실패하거나 비정상 응답을 준다.
-    # Then: 전체 응답은 502이고 Cache-Control은 no-store이며, 예외 문자열 없이 고정 문구를 돌려준다.
+    # Then: 전체 응답은 502이고 Cache-Control은 no-store이며, 응답 본문과 로그에 예외 메시지가 나오지 않는다.
     # How: 실패 종류별로 세 목록 각각의 자리에 가짜 오류를 넣고 나머지 둘은 정상 응답으로 둔 채
-    #      GET /api/timetable/depts를 호출해 상태 코드·헤더·고정 오류 문구를 검증한다.
+    #      GET /api/timetable/depts를 호출해 상태 코드·헤더·고정 오류 문구와 capsys 로그를 검증한다.
     set_now(NOON)
     route_wis_depts(net, {DEPT_MNAME_BY_GROUP[group]: _dept_failure_payload(group, failure_kind)})
 
     res = client.get("/api/timetable/depts", params={"year": 2027, "semester": 1, "campus": "H1"})
+    captured = capsys.readouterr()
 
     assert res.status_code == 502
     assert res.headers["cache-control"] == NO_STORE
     assert res.json() == {"detail": TIMETABLE_DEPTS_ERROR_DETAIL}
     assert "SECRET_" not in res.text
+    assert "SECRET_" not in captured.out
+    assert captured.err == ""
+    if failure_kind in DEPT_FAILURE_EXPECTED_LOG:
+        expected_exc = DEPT_FAILURE_EXPECTED_LOG[failure_kind]
+        assert captured.out == f"Error fetching timetable depts ({DEPT_MNAME_BY_GROUP[group]}): {expected_exc}\n"
+    else:
+        assert captured.out == ""
 
 
 # -------------------------------------------------------------------------------
-# A3. 허용되지 않은 연도·학기·캠퍼스 차단 및 KST/UTC 연도 경계 확인
+# A3. 허용되지 않은 연도·학기·캠퍼스 차단, 비정규 표기·중복 차단 및 KST/UTC 연도 경계 확인
 # -------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("query", [
-    pytest.param({"year": 2023, "semester": 1, "campus": "H1"}, id="year-too-old"),
-    pytest.param({"year": 2028, "semester": 1, "campus": "H1"}, id="year-too-future"),
-    pytest.param({"year": "abc", "semester": 1, "campus": "H1"}, id="year-not-int"),
-    pytest.param({"semester": 1, "campus": "H1"}, id="year-missing"),
-    pytest.param({"year": 2027, "semester": 0, "campus": "H1"}, id="semester-0"),
-    pytest.param({"year": 2027, "semester": 5, "campus": "H1"}, id="semester-5"),
-    pytest.param({"year": 2027, "semester": "x", "campus": "H1"}, id="semester-not-int"),
-    pytest.param({"year": 2027, "campus": "H1"}, id="semester-missing"),
-    pytest.param({"year": 2027, "semester": 1, "campus": "H3"}, id="campus-H3"),
-    pytest.param({"year": 2027, "semester": 1, "campus": "h1"}, id="campus-lowercase"),
-    pytest.param({"year": 2027, "semester": 1, "campus": "SEOUL"}, id="campus-SEOUL"),
-    pytest.param({"year": 2027, "semester": 1, "campus": ""}, id="campus-empty"),
-    pytest.param({"year": 2027, "semester": 1}, id="campus-missing"),
+    pytest.param({"year": "2023", "semester": "1", "campus": "H1"}, id="year-too-old"),
+    pytest.param({"year": "2028", "semester": "1", "campus": "H1"}, id="year-too-future"),
+    pytest.param({"year": "abc", "semester": "1", "campus": "H1"}, id="year-not-int"),
+    pytest.param({"year": "2026.0", "semester": "1", "campus": "H1"}, id="year-float"),
+    pytest.param({"year": " 2026", "semester": "1", "campus": "H1"}, id="year-leading-space"),
+    pytest.param({"year": "2026 ", "semester": "1", "campus": "H1"}, id="year-trailing-space"),
+    pytest.param({"year": "02026", "semester": "1", "campus": "H1"}, id="year-leading-zero"),
+    pytest.param({"year": "+2026", "semester": "1", "campus": "H1"}, id="year-plus-sign"),
+    pytest.param({"year": "2_026", "semester": "1", "campus": "H1"}, id="year-underscore"),
+    pytest.param({"semester": "1", "campus": "H1"}, id="year-missing"),
+    pytest.param({"year": "2027", "semester": "0", "campus": "H1"}, id="semester-0"),
+    pytest.param({"year": "2027", "semester": "5", "campus": "H1"}, id="semester-5"),
+    pytest.param({"year": "2027", "semester": "x", "campus": "H1"}, id="semester-not-int"),
+    pytest.param({"year": "2027", "semester": "1.0", "campus": "H1"}, id="semester-float"),
+    pytest.param({"year": "2027", "semester": " 1 ", "campus": "H1"}, id="semester-spaces"),
+    pytest.param({"year": "2027", "semester": "01", "campus": "H1"}, id="semester-leading-zero"),
+    pytest.param({"year": "2027", "semester": "+1", "campus": "H1"}, id="semester-plus-sign"),
+    pytest.param({"year": "2027", "campus": "H1"}, id="semester-missing"),
+    pytest.param({"year": "2027", "semester": "1", "campus": "H3"}, id="campus-H3"),
+    pytest.param({"year": "2027", "semester": "1", "campus": "h1"}, id="campus-lowercase"),
+    pytest.param({"year": "2027", "semester": "1", "campus": "SEOUL"}, id="campus-SEOUL"),
+    pytest.param({"year": "2027", "semester": "1", "campus": " H1"}, id="campus-leading-space"),
+    pytest.param({"year": "2027", "semester": "1", "campus": ""}, id="campus-empty"),
+    pytest.param({"year": "2027", "semester": "1"}, id="campus-missing"),
 ])
 def test_a3_timetable_depts_rejects_invalid_inputs(client, net, set_now, query):
-    # When: 허용되지 않은 연도, 학기, 캠퍼스를 보내거나 필수 값을 빠뜨린다.
+    # When: 허용되지 않은 연도, 학기, 캠퍼스나 비정규 표기(소수·공백·선행 0·+·_)를 보내거나 필수 값을 빠뜨린다.
     # Then: 4xx(400 또는 422)를 돌려주고 학교 서버에는 요청하지 않는다.
     # How: 시각을 2026-12-30 KST로 고정하고 잘못된 쿼리로 GET /api/timetable/depts를 호출해
     #      상태 코드가 400/422인지와 net.calls가 비어 있는지 확인한다.
@@ -769,6 +871,40 @@ def test_a3_timetable_depts_rejects_invalid_inputs(client, net, set_now, query):
 
     assert res.status_code in (400, 422)
     assert net.calls == []
+
+
+@pytest.mark.parametrize("raw_query", [
+    pytest.param("year=2020&year=2026&semester=1&campus=H1", id="dup-year-invalid-first"),
+    pytest.param("year=2026&year=2026&semester=1&campus=H1", id="dup-year-same"),
+    pytest.param("year=2026&semester=9&semester=1&campus=H1", id="dup-semester-invalid-first"),
+    pytest.param("year=2026&semester=1&semester=1&campus=H1", id="dup-semester-same"),
+    pytest.param("year=2026&semester=1&campus=H3&campus=H1", id="dup-campus-invalid-first"),
+    pytest.param("year=2026&semester=1&campus=H1&campus=H1", id="dup-campus-same"),
+])
+def test_a3_timetable_depts_rejects_duplicate_params(client, net, set_now, raw_query):
+    # When: year, semester, campus 중 하나라도 쿼리에 중복으로 들어온다.
+    # Then: 4xx를 돌려주고 학교 서버에는 요청하지 않는다.
+    # How: 중복 쿼리 문자열을 그대로 GET /api/timetable/depts에 보내 상태 코드와 net.calls를 확인한다.
+    set_now(NOON)
+    route_wis_depts(net)
+
+    res = client.get(f"/api/timetable/depts?{raw_query}")
+
+    assert res.status_code in (400, 422)
+    assert net.calls == []
+
+
+def test_a3_timetable_depts_ignores_unknown_params(client, net, set_now):
+    # When: 허용된 year, semester, campus 외에 모르는 추가 파라미터(중복 포함)가 함께 들어온다.
+    # Then: 모르는 파라미터는 무시하고 정상적으로 200을 돌려준다.
+    # How: foo=1&foo=2를 붙인 쿼리로 GET /api/timetable/depts를 호출해 200과 3회 학교 호출을 확인한다.
+    set_now(NOON)
+    route_wis_depts(net)
+
+    res = client.get("/api/timetable/depts?year=2026&semester=1&campus=H1&foo=1&foo=2")
+
+    assert res.status_code == 200
+    assert len(net.calls) == 3
 
 
 @pytest.mark.parametrize("utc_now, allowed_years, rejected_years", [
@@ -891,6 +1027,44 @@ def test_a4_post_timetable_legacy_contract(client, net, set_now, year, semester)
     }
 
 
+def test_a4_post_timetable_days_times_and_pf_fallback(client, net, set_now):
+    # When: POST /api/timetable에 days·times 필터를 넣고 pf를 빈 문자열("")로 보낸다.
+    # Then: 선택한 요일·교시만 "Y"로 학교 요청에 반영되고, 빈 pf는 "%"로 폴백되어 전송된다.
+    # How: days={"d1": "Y", "d3": "Y"}, times={"t2": "Y", "t12": "Y"}, pf="" 본문으로
+    #      POST /api/timetable을 호출해 학교로 나간 form 파라미터를 검증한다.
+    set_now(NOON)
+    net.routes["wis.hufs.ac.kr/hufs"] = wis_encoded({"dataCount": 0, "data": []})
+
+    body = {
+        "year": "2026",
+        "semester": "1",
+        "campus": "H1",
+        "dept_code": "A4AB2",
+        "keyword": "",
+        "gubun": "1",
+        "professor": "",
+        "pf": "",
+        "days": {"d1": "Y", "d3": "Y"},
+        "times": {"t2": "Y", "t12": "Y"},
+    }
+    res = client.post("/api/timetable", json=body)
+
+    assert res.status_code == 200
+    assert res.json() == []
+    assert len(net.requests) == 1
+    sent_data = net.requests[0]["data"]
+    assert sent_data["pf"] == "%"
+    assert sent_data["d1"] == "Y"
+    assert sent_data["d3"] == "Y"
+    for day_key in ("d2", "d4", "d5", "d6"):
+        assert sent_data[day_key] == "N"
+    assert sent_data["t2"] == "Y"
+    assert sent_data["t12"] == "Y"
+    for idx in range(1, 13):
+        if idx not in (2, 12):
+            assert sent_data[f"t{idx}"] == "N"
+
+
 # -------------------------------------------------------------------------------
 # A5. 미공개 학기(0건 또는 "전체"만 있음)는 200 + 1시간 캐시
 # -------------------------------------------------------------------------------
@@ -899,6 +1073,7 @@ def test_a4_post_timetable_legacy_contract(client, net, set_now, year, semester)
 @pytest.mark.parametrize("empty_payload", [
     pytest.param({"dataCount": 0}, id="no-data-key"),
     pytest.param({"dataCount": 0, "data": None}, id="null-data"),
+    pytest.param({"dataCount": 0, "data": []}, id="empty-list-data"),
 ])
 def test_a5_timetable_depts_empty_list_caches_one_hour(
     client, net, set_now, group, empty_payload

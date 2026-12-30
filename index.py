@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*- 
 import os
 from dotenv import load_dotenv
-from fastapi import FastAPI, Response, Query, HTTPException, Header
+from fastapi import FastAPI, Request, Response, Query, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 import calendar
 import requests
@@ -688,8 +688,8 @@ TIMETABLE_DEPTS_ERROR_MESSAGE = "학교 서버에서 학과 목록을 가져오�
 
 
 def _fetch_timetable_dept_group(
-    year: int,
-    semester: int,
+    year: str,
+    semester: str,
     campus: str,
     m_name: str,
     extra_params: Dict[str, str],
@@ -701,8 +701,8 @@ def _fetch_timetable_dept_group(
         "mName": m_name,
         "cName": "hufs.stu1.STU1_C008",
         **extra_params,
-        "ledg_year": str(year),
-        "ledg_sessn": str(semester),
+        "ledg_year": year,
+        "ledg_sessn": semester,
         "campus": campus,
     }
     try:
@@ -738,7 +738,7 @@ def _fetch_timetable_dept_group(
     else:
         return None
 
-    if not raw_items:
+    if len(raw_items) != data_count:
         return None
 
     items: List[Dict[str, str]] = []
@@ -761,17 +761,23 @@ def _has_real_depts(items: List[Dict[str, str]]) -> bool:
 
 @app.get("/api/timetable/depts")
 def get_timetable_depts(
+    request: Request,
     response: Response,
-    year: int = Query(...),
-    semester: int = Query(...),
+    year: str = Query(...),
+    semester: str = Query(...),
     campus: str = Query(...),
 ):
     """시간표 검색용 학과·교양·기초 목록을 반환합니다."""
+    for key in ("year", "semester", "campus"):
+        if len(request.query_params.getlist(key)) > 1:
+            raise HTTPException(status_code=400, detail="중복된 파라미터는 허용되지 않습니다.")
+
     kst = timezone(timedelta(hours=9))
     current_year = datetime.now(kst).year
-    if not (current_year - 2 <= year <= current_year + 1):
+    allowed_years = {str(y) for y in range(current_year - 2, current_year + 2)}
+    if year not in allowed_years:
         raise HTTPException(status_code=400, detail="허용되지 않은 연도입니다.")
-    if semester not in (1, 2, 3, 4):
+    if semester not in ("1", "2", "3", "4"):
         raise HTTPException(status_code=400, detail="허용되지 않은 학기입니다.")
     if campus not in ("H1", "H2"):
         raise HTTPException(status_code=400, detail="허용되지 않은 캠퍼스입니다.")
