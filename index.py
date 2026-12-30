@@ -142,6 +142,8 @@ CACHE_APP_NOTICES = "public, max-age=0, s-maxage=86400"  # 새로 배포하면 C
 CACHE_DATA = "public, max-age=0, s-maxage=1800, stale-while-revalidate=1800"
 CACHE_WEATHER = "public, max-age=0, s-maxage=600, stale-while-revalidate=600"
 CACHE_LIBRARY = "s-maxage=60, stale-while-revalidate=60"
+CACHE_TIMETABLE_DEPTS = "public, max-age=0, s-maxage=86400, stale-while-revalidate=86400"
+CACHE_TIMETABLE_DEPTS_EMPTY = "public, max-age=0, s-maxage=3600, stale-while-revalidate=3600"
 NO_STORE = "no-store"  # 실패한 응답
 
 # 학사일정은 거의 바뀌지 않으므로 인스턴스 메모리에 하루 보관한다.
@@ -668,6 +670,140 @@ async def search_timetable(req: SearchRequest):
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"학교 서버 통신 오류: {str(e)}")
+
+
+TIMETABLE_WIS_URL = "https://wis.hufs.ac.kr/hufs"
+TIMETABLE_WIS_HEADERS = {
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'Referer': 'https://wis.hufs.ac.kr/hufs',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+}
+TIMETABLE_DEPT_SPECS = (
+    ("major", "process3_1a", {"org_sect": "A"}, "hakkwaName1", "hakkwaCode1"),
+    ("liberal", "process4_1a", {}, "fieldName2", "fieldCode2"),
+    ("basic", "process4_1b", {}, "fieldName2", "fieldCode2"),
+)
+TIMETABLE_DEPT_WILDCARD_CODES = frozenset({"3%", "7%"})
+TIMETABLE_DEPTS_ERROR_MESSAGE = "학교 서버에서 학과 목록을 가져오지 못했습니다."
+
+
+def _fetch_timetable_dept_group(
+    year: int,
+    semester: int,
+    campus: str,
+    m_name: str,
+    extra_params: Dict[str, str],
+    name_field: str,
+    code_field: str,
+) -> Optional[List[Dict[str, str]]]:
+    """학교 WIS에서 학과·영역 목록 하나를 조회하고 정제합니다. 실패하면 None을 돌려줍니다."""
+    params = {
+        "mName": m_name,
+        "cName": "hufs.stu1.STU1_C008",
+        **extra_params,
+        "ledg_year": str(year),
+        "ledg_sessn": str(semester),
+        "campus": campus,
+    }
+    try:
+        res = requests.post(
+            TIMETABLE_WIS_URL,
+            data=params,
+            headers=TIMETABLE_WIS_HEADERS,
+            timeout=10,
+        )
+        res.raise_for_status()
+        payload = json.loads(unquote(res.text))
+    except Exception as e:
+        print(f"Error fetching timetable depts ({m_name}): {type(e).__name__}")
+        return None
+
+    if not isinstance(payload, dict) or "dataCount" not in payload:
+        return None
+
+    data_count = payload["dataCount"]
+    if isinstance(data_count, bool) or not isinstance(data_count, int) or data_count < 0:
+        return None
+
+    raw_data = payload.get("data")
+    if data_count == 0:
+        if raw_data is None or raw_data == []:
+            return []
+        return None
+
+    if isinstance(raw_data, dict):
+        raw_items = [raw_data]
+    elif isinstance(raw_data, list):
+        raw_items = raw_data
+    else:
+        return None
+
+    if not raw_items:
+        return None
+
+    items: List[Dict[str, str]] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            return None
+        name = raw_item.get(name_field)
+        code = raw_item.get(code_field)
+        if not isinstance(name, str) or not isinstance(code, str) or not name.strip() or not code.strip():
+            return None
+        items.append({"name": name, "code": code})
+
+    return items
+
+
+def _has_real_depts(items: List[Dict[str, str]]) -> bool:
+    """'전체'(3%, 7%) 외 실제 학과·영역 항목이 하나라도 있는지 확인합니다."""
+    return any(item["code"] not in TIMETABLE_DEPT_WILDCARD_CODES for item in items)
+
+
+@app.get("/api/timetable/depts")
+def get_timetable_depts(
+    response: Response,
+    year: int = Query(...),
+    semester: int = Query(...),
+    campus: str = Query(...),
+):
+    """시간표 검색용 학과·교양·기초 목록을 반환합니다."""
+    kst = timezone(timedelta(hours=9))
+    current_year = datetime.now(kst).year
+    if not (current_year - 2 <= year <= current_year + 1):
+        raise HTTPException(status_code=400, detail="허용되지 않은 연도입니다.")
+    if semester not in (1, 2, 3, 4):
+        raise HTTPException(status_code=400, detail="허용되지 않은 학기입니다.")
+    if campus not in ("H1", "H2"):
+        raise HTTPException(status_code=400, detail="허용되지 않은 캠퍼스입니다.")
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        futures = {
+            key: pool.submit(
+                _fetch_timetable_dept_group,
+                year,
+                semester,
+                campus,
+                m_name,
+                extra_params,
+                name_field,
+                code_field,
+            )
+            for key, m_name, extra_params, name_field, code_field in TIMETABLE_DEPT_SPECS
+        }
+        results = {key: future.result() for key, future in futures.items()}
+
+    if any(items is None for items in results.values()):
+        raise HTTPException(
+            status_code=502,
+            detail=TIMETABLE_DEPTS_ERROR_MESSAGE,
+            headers={"Cache-Control": NO_STORE},
+        )
+
+    all_ready = all(_has_real_depts(items) for items in results.values())
+    response.headers["Cache-Control"] = (
+        CACHE_TIMETABLE_DEPTS if all_ready else CACHE_TIMETABLE_DEPTS_EMPTY
+    )
+    return results
 
 @app.get("/api/app-notices")
 def get_app_notices(response: Response):
