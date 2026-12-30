@@ -759,6 +759,10 @@ def _dept_failure_payload(group, kind):
         return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: ""}]})
     if kind == "blank_code":
         return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: "   "}]})
+    if kind == "non_str_name":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: 123, code_key: "A4AB2"}]})
+    if kind == "non_str_code":
+        return wis_encoded({"dataCount": 1, "data": [{name_key: "영어학과", code_key: 123}]})
     raise ValueError(kind)
 
 
@@ -802,6 +806,8 @@ DEPT_FAILURE_EXPECTED_LOG = {
     "whitespace_name",
     "empty_code",
     "blank_code",
+    "non_str_name",
+    "non_str_code",
 ])
 def test_a2_timetable_depts_failure_returns_502_no_store(
     client, net, set_now, capsys, group, failure_kind
@@ -1063,6 +1069,82 @@ def test_a4_post_timetable_days_times_and_pf_fallback(client, net, set_now):
     for idx in range(1, 13):
         if idx not in (2, 12):
             assert sent_data[f"t{idx}"] == "N"
+
+
+def test_a4_post_timetable_keyword_and_professor_params(client, net, set_now):
+    # When: POST /api/timetable에 keyword와 professor 검색어를 넣어 부른다.
+    # Then: 학교 요청의 subjt_nm과 emp_nm에 넣은 값이 그대로 전달된다.
+    # How: keyword="영어", professor="홍길동" 본문으로 POST /api/timetable을 호출해
+    #      학교로 전송된 form 파라미터의 subjt_nm, emp_nm 값을 검증한다.
+    set_now(NOON)
+    net.routes["wis.hufs.ac.kr/hufs"] = wis_encoded({"dataCount": 0, "data": []})
+
+    body = {
+        "year": "2026",
+        "semester": "1",
+        "campus": "H1",
+        "dept_code": "A4AB2",
+        "keyword": "영어",
+        "gubun": "1",
+        "professor": "홍길동",
+        "days": {},
+        "times": {},
+    }
+    res = client.post("/api/timetable", json=body)
+
+    assert res.status_code == 200
+    assert res.json() == []
+    assert len(net.requests) == 1
+    assert net.requests[0]["data"]["subjt_nm"] == "영어"
+    assert net.requests[0]["data"]["emp_nm"] == "홍길동"
+
+
+def test_a4_post_timetable_single_dict_course(client, net, set_now):
+    # When: 학교가 강의 1건 응답의 data를 리스트가 아니라 dict 하나로 돌려준다.
+    # Then: 1건짜리 리스트로 정규화되어 기존 응답 필드 9개와 값으로 200을 돌려준다.
+    # How: data가 단일 dict인 가짜 WIS 응답을 설정하고 POST /api/timetable을 호출해 응답 JSON을 확인한다.
+    set_now(NOON)
+    net.routes["wis.hufs.ac.kr/hufs"] = wis_encoded({
+        "dataCount": 1,
+        "data": {
+            "lssnCd": "A01101101",
+            "subjtNaKr": "영어학개론",
+            "empNm": "홍길동",
+            "dayTime": "월 1 2 (0101)",
+            "comptFldNm": "전공",
+            "unitNum": "3",
+            "lectrOffrNo": "35",
+            "lectrConstNo": "40",
+            "etc": "원어강의",
+            "dstGrad": "1",
+        },
+    })
+
+    body = {
+        "year": "2026",
+        "semester": "1",
+        "campus": "H1",
+        "dept_code": "A4AB2",
+        "keyword": "",
+        "gubun": "1",
+        "professor": "",
+        "days": {},
+        "times": {},
+    }
+    res = client.post("/api/timetable", json=body)
+
+    assert res.status_code == 200
+    assert res.json() == [{
+        "c_id": "A01101101",
+        "c_name": "영어학개론",
+        "professor": "홍길동",
+        "time": "월 1 2 (0101)",
+        "area": "전공",
+        "credit": "3",
+        "capacity": "35/40",
+        "note": "원어강의",
+        "grade": "1",
+    }]
 
 
 # -------------------------------------------------------------------------------
