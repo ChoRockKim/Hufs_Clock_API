@@ -1,20 +1,21 @@
 # -*- coding: utf-8 -*-
 """캐시 정책·크롤링 실패 처리 테스트. 네트워크는 모두 가짜다.
 
-실행: python -m unittest -v
+실행: uv run pytest
 """
-import contextlib
-import io
 import json
+import socket
 import subprocess
 import sys
 import threading
-import unittest
-from unittest import mock
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
+import pytest
 import requests
-from fastapi import Response
+from fastapi import HTTPException, Response
 
+import daily_report
 import index
 
 SCHEDULE_HTML = """<div id="timeTableList"><ul>
@@ -33,8 +34,18 @@ MAINTENANCE_HTML = "<html><body>점검 중입니다</body></html>"
 NO_STORE = "no-store"
 DATA_CACHE = "public, max-age=0, s-maxage=1800, stale-while-revalidate=1800"
 
+both_campuses = pytest.mark.parametrize(
+    "endpoint, meal_url",
+    [(index.get_all_data, "/1/getMenu"), (index.get_global_data, "/2/getMenu")],
+    ids=["seoul", "global"],
+)
 
-def fake_response(text="", status=200):
+
+# ===============================================================================
+# 가짜 네트워크
+# ===============================================================================
+
+def fake_response(text, status=200):
     res = requests.Response()
     res.status_code = status
     res.encoding = "utf-8"
@@ -46,208 +57,283 @@ def fake_response(text="", status=200):
 class FakeNetwork:
     """URL 일부 → 응답 본문·Response·예외. 동시에 불리므로 호출 기록은 잠그고 남긴다."""
 
-    def __init__(self, routes):
-        self.routes = routes
+    def __init__(self):
+        self.routes = {}
         self.calls = []
+        self.before_answer = lambda: None
         self._lock = threading.Lock()
 
-    def __call__(self, url, **kwargs):
+    def request(self, url, **kwargs):
         with self._lock:
             self.calls.append(url)
+        self.before_answer()
         for part, result in self.routes.items():
             if part in url:
                 if isinstance(result, Exception):
                     raise result
                 return fake_response(result) if isinstance(result, str) else result
-        raise AssertionError(f"예상하지 못한 요청: {url}")
+        pytest.fail(f"예상하지 못한 요청: {url}")
 
     def count(self, part):
         return sum(part in url for url in self.calls)
 
 
-class ApiTestCase(unittest.TestCase):
-    def setUp(self):
-        index._schedule_cache.update(value=None, expires_at=0.0)
+@pytest.fixture(autouse=True)
+def block_real_network(monkeypatch):
+    """실제 네트워크를 쓰면 실패시킨다.
 
-    def call(self, endpoint, routes, **kwargs):
-        """엔드포인트를 부르고 (본문, Cache-Control, 가짜 네트워크)를 돌려준다."""
-        net = FakeNetwork(routes)
-        response = Response()
-        with mock.patch.object(index.requests, "get", net), \
-                mock.patch.object(index.requests, "post", net), \
-                contextlib.redirect_stdout(io.StringIO()):
-            body = endpoint(response, **kwargs)
-        return body, response.headers["cache-control"], net
+    pytest.fail 의 예외는 Exception 이 아니라서 index.py 의 `except Exception` 에 삼켜지지 않는다.
+    """
+    def blocked(*args, **kwargs):
+        pytest.fail("테스트가 실제 네트워크를 쓰려고 했습니다.")
 
-
-def data_routes(overrides=None):
-    return {"11360": SCHEDULE_HTML, "11281": NOTICE_HTML, "11282": NOTICE_HTML, "getMenu": MEAL_HTML,
-            **(overrides or {})}
+    monkeypatch.setattr(socket, "getaddrinfo", blocked)
+    monkeypatch.setattr(socket.socket, "connect", blocked)
+    monkeypatch.setattr(socket.socket, "connect_ex", blocked)
 
 
-class DataTest(ApiTestCase):
-    ENDPOINTS = (index.get_all_data, index.get_global_data)
-
-    def test_success_is_cached_and_keeps_shape(self):
-        for endpoint, campus in zip(self.ENDPOINTS, ("/1/getMenu", "/2/getMenu")):
-            with self.subTest(endpoint.__name__):
-                body, cache, net = self.call(endpoint, data_routes())
-                self.assertEqual(cache, DATA_CACHE)
-                self.assertEqual(list(body), ["schedule", "notices", "meals", "timestamp"])
-                self.assertEqual(body["schedule"], {"first_start": "03.02", "first_end": "06.21"})
-                self.assertEqual(body["notices"], [
-                    {"date": "2026.12.30", "title": "공지", "link": "https://www.hufs.ac.kr/n/1"}] * 2)
-                self.assertEqual(body["meals"], [
-                    {"time": "중식", "menus": [{"name": "김치알밥", "price": "4,000원"}]}])
-                self.assertEqual(net.count(campus), 1)
-
-    def test_any_failure_is_not_cached_and_rest_survives(self):
-        failures = {
-            "timeout": requests.Timeout("느림"),
-            "http500": fake_response("오류", 500),
-            "maintenance": MAINTENANCE_HTML,
-        }
-        for endpoint in self.ENDPOINTS:
-            for page in ("11360", "11281", "11282", "getMenu"):
-                for name, failure in failures.items():
-                    with self.subTest(endpoint=endpoint.__name__, page=page, failure=name):
-                        self.setUp()
-                        body, cache, _ = self.call(endpoint, data_routes({page: failure}))
-                        self.assertEqual(cache, NO_STORE)
-                        self.assertEqual(body["schedule"] == {}, page == "11360")
-                        self.assertEqual(len(body["notices"]), 1 if page in ("11281", "11282") else 2)
-                        self.assertEqual(body["meals"] == [], page == "getMenu")
-
-    def test_legitimately_empty_meals_are_cached(self):
-        for endpoint in self.ENDPOINTS:
-            with self.subTest(endpoint.__name__):
-                body, cache, _ = self.call(endpoint, data_routes({"getMenu": NO_MEAL_HTML}))
-                self.assertEqual(cache, DATA_CACHE)
-                self.assertEqual(body["meals"], [{"time": "중식", "menus": []}])
-
-    def test_pages_are_fetched_concurrently(self):
-        # 네 요청이 모두 도착해야 풀리는 벽. 차례로 받으면 시간 초과로 실패한다.
-        barrier = threading.Barrier(4, timeout=5)
-        net = FakeNetwork(data_routes())
-
-        def wait_then_answer(url, **kwargs):
-            barrier.wait()
-            return net(url, **kwargs)
-
-        response = Response()
-        with mock.patch.object(index.requests, "get", wait_then_answer), \
-                mock.patch.object(index.requests, "post", wait_then_answer), \
-                contextlib.redirect_stdout(io.StringIO()):
-            index.get_all_data(response)
-        self.assertEqual(response.headers["cache-control"], DATA_CACHE)
+@pytest.fixture(autouse=True)
+def empty_schedule_cache(monkeypatch):
+    monkeypatch.setattr(index, "_schedule_cache", {"value": None, "expires_at": 0.0})
 
 
-class ScheduleCacheTest(ApiTestCase):
-    def test_reused_across_endpoints_for_a_day(self):
-        with mock.patch.object(index.time, "time", return_value=1000.0) as clock:
-            first, _, _ = self.call(index.get_all_data, data_routes())
-
-            clock.return_value += 24 * 60 * 60 - 1
-            # 보관 중이면 학교 페이지가 죽어 있어도 요청하지 않는다
-            second, cache, net = self.call(index.get_global_data, data_routes({"11360": requests.Timeout()}))
-            self.assertEqual(net.count("11360"), 0)
-            self.assertEqual(second["schedule"], first["schedule"])
-            self.assertEqual(cache, DATA_CACHE)
-
-            clock.return_value += 1
-            _, _, net = self.call(index.get_all_data, data_routes())
-            self.assertEqual(net.count("11360"), 1)
-
-    def test_failed_or_empty_schedule_is_not_kept(self):
-        for name, bad in (("failed", requests.Timeout()), ("empty", EMPTY_SCHEDULE_HTML)):
-            with self.subTest(name):
-                self.setUp()
-                body, _, _ = self.call(index.get_all_data, data_routes({"11360": bad}))
-                self.assertEqual(body["schedule"], {})
-                body, _, net = self.call(index.get_all_data, data_routes())
-                self.assertEqual(net.count("11360"), 1)
-                self.assertIn("first_start", body["schedule"])
+@pytest.fixture
+def net(monkeypatch):
+    network = FakeNetwork()
+    monkeypatch.setattr(index.requests, "get", network.request)
+    monkeypatch.setattr(index.requests, "post", network.request)
+    return network
 
 
-class LibraryTest(ApiTestCase):
-    def test_success(self):
-        body, cache, _ = self.call(
-            index.get_library_seats, {"pyxis-api/2": '{"success": true, "data": {}}'}, campus="global")
-        self.assertEqual(cache, "s-maxage=60, stale-while-revalidate=60")
-        self.assertEqual(body, {"success": True, "data": {}, "campus": "GLOBAL"})
+@pytest.fixture
+def school(net):
+    """학교 페이지 4개가 모두 정상인 상태."""
+    net.routes = {"11360": SCHEDULE_HTML, "11281": NOTICE_HTML, "11282": NOTICE_HTML, "getMenu": MEAL_HTML}
+    return net
 
-    def test_failures_are_not_cached(self):
-        for failure in (requests.Timeout("느림"), MAINTENANCE_HTML, '{"success": false}',
-                        fake_response('{"success": false}', 500)):
-            with self.subTest(repr(failure)):
-                body, cache, _ = self.call(index.get_library_seats, {"pyxis-api": failure}, campus="SEOUL")
-                self.assertEqual(cache, NO_STORE)
-                self.assertFalse(body["success"])
 
+def call(endpoint, **kwargs):
+    """엔드포인트를 부르고 (본문, Cache-Control)을 돌려준다."""
+    response = Response()
+    body = endpoint(response, **kwargs)
+    return body, response.headers["cache-control"]
+
+
+def test_real_network_is_blocked():
+    with pytest.raises(pytest.fail.Exception, match="실제 네트워크"):
+        requests.get("http://127.0.0.1:9")
+
+
+# ===============================================================================
+# /api/data, /api/global/data
+# ===============================================================================
+
+@both_campuses
+def test_data_success_is_cached_and_keeps_shape(school, endpoint, meal_url):
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert list(body) == ["schedule", "notices", "meals", "timestamp"]
+    assert body["schedule"] == {"first_start": "03.02", "first_end": "06.21"}
+    assert body["notices"] == [
+        {"date": "2026.12.30", "title": "공지", "link": "https://www.hufs.ac.kr/n/1"}] * 2
+    assert body["meals"] == [{"time": "중식", "menus": [{"name": "김치알밥", "price": "4,000원"}]}]
+    assert school.count(meal_url) == 1
+
+
+@both_campuses
+@pytest.mark.parametrize("page", ["11360", "11281", "11282", "getMenu"])
+@pytest.mark.parametrize("failure", [
+    pytest.param(requests.Timeout("느림"), id="timeout"),
+    pytest.param(fake_response("오류", 500), id="http500"),
+    pytest.param(MAINTENANCE_HTML, id="maintenance"),
+])
+def test_data_failure_is_not_cached_and_rest_survives(school, endpoint, meal_url, page, failure):
+    school.routes[page] = failure
+
+    body, cache = call(endpoint)
+
+    assert cache == NO_STORE
+    assert (body["schedule"] == {}) == (page == "11360")
+    assert len(body["notices"]) == (1 if page in ("11281", "11282") else 2)
+    assert (body["meals"] == []) == (page == "getMenu")
+
+
+@both_campuses
+def test_legitimately_empty_meals_are_cached(school, endpoint, meal_url):
+    school.routes["getMenu"] = NO_MEAL_HTML
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert body["meals"] == [{"time": "중식", "menus": []}]
+
+
+def test_pages_are_fetched_concurrently(school):
+    # 네 요청이 모두 도착해야 풀리는 벽. 차례로 받으면 시간 초과로 실패한다.
+    school.before_answer = threading.Barrier(4, timeout=5).wait
+
+    _, cache = call(index.get_all_data)
+
+    assert cache == DATA_CACHE
+
+
+# ===============================================================================
+# 학사일정 보관
+# ===============================================================================
+
+def test_schedule_is_reused_across_endpoints_for_a_day(school, monkeypatch):
+    clock = SimpleNamespace(now=1000.0)
+    monkeypatch.setattr(index, "time", SimpleNamespace(time=lambda: clock.now))
+    first, _ = call(index.get_all_data)
+    assert school.count("11360") == 1
+
+    # 보관 중이면 학교 페이지가 죽어 있어도 요청하지 않는다
+    clock.now += 24 * 60 * 60 - 1
+    school.routes["11360"] = requests.Timeout()
+    second, cache = call(index.get_global_data)
+    assert school.count("11360") == 1
+    assert second["schedule"] == first["schedule"]
+    assert cache == DATA_CACHE
+
+    clock.now += 1
+    school.routes["11360"] = SCHEDULE_HTML
+    call(index.get_all_data)
+    assert school.count("11360") == 2
+
+
+@pytest.mark.parametrize("bad", [
+    pytest.param(requests.Timeout(), id="failed"),
+    pytest.param(EMPTY_SCHEDULE_HTML, id="empty"),
+])
+def test_failed_or_empty_schedule_is_not_kept(school, bad):
+    school.routes["11360"] = bad
+    body, _ = call(index.get_all_data)
+    assert body["schedule"] == {}
+
+    school.routes["11360"] = SCHEDULE_HTML
+    body, _ = call(index.get_all_data)
+    assert school.count("11360") == 2
+    assert "first_start" in body["schedule"]
+
+
+# ===============================================================================
+# /api/library
+# ===============================================================================
+
+def test_library_success(net):
+    net.routes = {"pyxis-api/2": '{"success": true, "data": {}}'}
+
+    body, cache = call(index.get_library_seats, campus="global")
+
+    assert cache == "s-maxage=60, stale-while-revalidate=60"
+    assert body == {"success": True, "data": {}, "campus": "GLOBAL"}
+
+
+@pytest.mark.parametrize("failure", [
+    pytest.param(requests.Timeout("느림"), id="timeout"),
+    pytest.param(MAINTENANCE_HTML, id="not-json"),
+    pytest.param('{"success": false}', id="success-false"),
+    pytest.param(fake_response('{"success": false}', 500), id="http500"),
+])
+def test_library_failure_is_not_cached(net, failure):
+    net.routes = {"pyxis-api": failure}
+
+    body, cache = call(index.get_library_seats, campus="SEOUL")
+
+    assert cache == NO_STORE
+    assert not body["success"]
+
+
+# ===============================================================================
+# /api/weather
+# ===============================================================================
 
 def weather_json(items):
     return json.dumps({"response": {"body": {"items": {"item": items}}}})
 
 
-class WeatherTest(ApiTestCase):
-    CURRENT = weather_json([{"category": "T1H", "obsrValue": "3"}])
+CURRENT_WEATHER = weather_json([{"category": "T1H", "obsrValue": "3"}])
+NO_WEATHER_DATA = '{"response": {"header": {"resultCode": "03"}}}'
 
-    def forecast(self):
-        tomorrow = (index.datetime.now(index.timezone(index.timedelta(hours=9)))
-                    + index.timedelta(days=1)).strftime("%Y%m%d")
-        return weather_json([
+
+def test_weather_success(net):
+    tomorrow = (datetime.now(timezone(timedelta(hours=9))) + timedelta(days=1)).strftime("%Y%m%d")
+    net.routes = {
+        "getUltraSrtNcst": CURRENT_WEATHER,
+        "getVilageFcst": weather_json([
             {"category": category, "fcstDate": tomorrow, "fcstTime": "0600", "fcstValue": value}
-            for category, value in (("SKY", "1"), ("TMN", "-2"), ("TMX", "5"))])
+            for category, value in (("SKY", "1"), ("TMN", "-2"), ("TMX", "5"))]),
+    }
 
-    def test_success(self):
-        body, cache, _ = self.call(
-            index.get_weather, {"getUltraSrtNcst": self.CURRENT, "getVilageFcst": self.forecast()}, campus="SEOUL")
-        self.assertEqual(cache, "public, max-age=0, s-maxage=600, stale-while-revalidate=600")
-        self.assertEqual(list(body), ["status", "campus", "checkTime", "forecastTime", "data"])
-        self.assertEqual(body["data"], {
-            "temp": "3", "humidity": "-", "rainType": "0", "sky": "1", "tmn": "-2", "tmx": "5"})
+    body, cache = call(index.get_weather, campus="SEOUL")
 
-    def test_errors_are_not_cached(self):
-        no_data = '{"response": {"header": {"resultCode": "03"}}}'
-        for name, current, forecast, status in (
-            ("timeout", requests.Timeout(), "", "error"),
-            ("http500", fake_response("", 500), "", "error"),
-            ("not json", "<xml/>", "", "error"),
-            ("no current data", no_data, "", "error"),
-            ("forecast timeout", self.CURRENT, requests.Timeout(), "error"),
-            ("no forecast data", self.CURRENT, no_data, "success"),
-        ):
-            with self.subTest(name):
-                body, cache, _ = self.call(
-                    index.get_weather, {"getUltraSrtNcst": current, "getVilageFcst": forecast}, campus="SEOUL")
-                self.assertEqual(cache, NO_STORE)
-                self.assertEqual(body["status"], status)
+    assert cache == "public, max-age=0, s-maxage=600, stale-while-revalidate=600"
+    assert list(body) == ["status", "campus", "checkTime", "forecastTime", "data"]
+    assert body["data"] == {
+        "temp": "3", "humidity": "-", "rainType": "0", "sky": "1", "tmn": "-2", "tmx": "5"}
 
 
-class MiscTest(ApiTestCase):
-    def test_app_notices(self):
-        body, cache, _ = self.call(index.get_app_notices, {})
-        self.assertEqual(cache, "public, max-age=0, s-maxage=86400")
-        ids = [notice["id"] for notice in body]
-        self.assertEqual(ids, sorted(ids, reverse=True))
+@pytest.mark.parametrize("current, forecast, status", [
+    pytest.param(requests.Timeout(), "", "error", id="timeout"),
+    pytest.param(fake_response("", 500), "", "error", id="http500"),
+    pytest.param("<xml/>", "", "error", id="not-json"),
+    pytest.param(NO_WEATHER_DATA, "", "error", id="no-current-data"),
+    pytest.param(CURRENT_WEATHER, requests.Timeout(), "error", id="forecast-timeout"),
+    pytest.param(CURRENT_WEATHER, NO_WEATHER_DATA, "success", id="no-forecast-data"),
+])
+def test_weather_failure_is_not_cached(net, current, forecast, status):
+    net.routes = {"getUltraSrtNcst": current, "getVilageFcst": forecast}
 
-    def test_daily_report_is_imported_only_by_cron(self):
-        code = "import sys, index; sys.exit('daily_report' in sys.modules or 'google.auth' in sys.modules)"
-        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
+    body, cache = call(index.get_weather, campus="SEOUL")
 
-    def test_cron_error_handling(self):
-        import daily_report
-        with mock.patch.dict(index.os.environ, {"CRON_SECRET": "test"}):
-            for error, status in ((daily_report.ReportConfigError("X"), 500), (requests.Timeout(), 502)):
-                with mock.patch.object(daily_report, "run", side_effect=error), \
-                        self.assertRaises(index.HTTPException) as caught:
-                    index.cron_daily_report("Bearer test")
-                self.assertEqual(caught.exception.status_code, status)
-            with mock.patch.object(daily_report, "run") as run, self.assertRaises(index.HTTPException) as caught:
-                index.cron_daily_report("Bearer wrong")
-            self.assertEqual(caught.exception.status_code, 401)
-            run.assert_not_called()
+    assert cache == NO_STORE
+    assert body["status"] == status
 
 
-if __name__ == "__main__":
-    unittest.main()
+# ===============================================================================
+# /api/app-notices, cron
+# ===============================================================================
+
+def test_app_notices():
+    body, cache = call(index.get_app_notices)
+
+    assert cache == "public, max-age=0, s-maxage=86400"
+    ids = [notice["id"] for notice in body]
+    assert ids == sorted(ids, reverse=True)
+
+
+def test_daily_report_is_imported_only_by_cron():
+    # 이미 import 된 모듈의 영향을 받지 않도록 새 프로세스에서 확인한다 (네트워크 차단도 따로 건다)
+    code = (
+        "import socket, sys\n"
+        "socket.getaddrinfo = socket.socket.connect = None\n"
+        "import index\n"
+        "sys.exit('daily_report' in sys.modules or 'google.auth' in sys.modules)"
+    )
+    assert subprocess.run([sys.executable, "-c", code], cwd=index.os.path.dirname(index.__file__)).returncode == 0
+
+
+@pytest.mark.parametrize("error, status", [
+    pytest.param(daily_report.ReportConfigError("X"), 500, id="config"),
+    pytest.param(requests.Timeout(), 502, id="external-api"),
+])
+def test_cron_error_status(monkeypatch, error, status):
+    def failing_run():
+        raise error
+
+    monkeypatch.setenv("CRON_SECRET", "test")
+    monkeypatch.setattr(daily_report, "run", failing_run)
+
+    with pytest.raises(HTTPException) as caught:
+        index.cron_daily_report("Bearer test")
+    assert caught.value.status_code == status
+
+
+def test_cron_rejects_wrong_secret(monkeypatch):
+    monkeypatch.setenv("CRON_SECRET", "test")
+    monkeypatch.setattr(daily_report, "run", lambda: pytest.fail("인증 없이 리포트가 실행됐습니다."))
+
+    with pytest.raises(HTTPException) as caught:
+        index.cron_daily_report("Bearer wrong")
+    assert caught.value.status_code == 401

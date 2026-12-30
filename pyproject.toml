@@ -1,0 +1,20 @@
+[project]
+name = "hufs-clock-api"
+version = "0.1.0"
+requires-python = "==3.12.*"  # Vercel 운영 함수와 같은 버전
+dependencies = [
+    "beautifulsoup4>=4.15.0",
+    "fastapi>=0.170.4",
+    "google-auth>=2.63.7",
+    "python-dotenv>=1.2.5",
+    "requests>=2.34.2",
+    "uvicorn>=0.58.0",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
