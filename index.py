@@ -15,7 +15,7 @@ import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from urllib.parse import unquote
-from typing import Dict, Optional, List
+from typing import Dict, Optional, List, Tuple
 
 load_dotenv()
 
@@ -155,7 +155,7 @@ _schedule_inflight: Optional[Future] = None  # 지금 진행 중인 크롤링. �
 # ===============================================================================
 # 2. 크롤링 함수
 # 실패하면 None 을 돌려준다. 페이지는 왔지만 읽을 내용이 하나도 없는 경우(점검·오류 페이지)도 실패다.
-# 방학처럼 학식이 없는 주는 식사 행의 menus 가 빈 목록으로 오며, 이것은 정상이다.
+# 방학처럼 학식이 없는 주는 식사 행의 menus 가 빈 값 6칸으로 오며, 이것은 정상이다.
 # ===============================================================================
 
 def get_schedule() -> Optional[Dict[str, str]]:
@@ -269,97 +269,184 @@ def crawl_notices(url: str) -> Optional[List[Dict[str, str]]]:
         print("Error crawling notices from", url, ":", str(e))
         return None
 
+MEAL_DATE_ID_RE = re.compile(r"^date_(\d{4}-\d{2}-\d{2})$")
+
+
+def _meal_week_segments(today: date) -> List[Tuple[date, date]]:
+    """일요일 시작 주간을 달별로 나눕니다. 한 달 안이면 1개, 두 달에 걸치면 2개입니다."""
+    start_of_week = today - timedelta(days=(today.weekday() + 1) % 7)
+    end_of_week = start_of_week + timedelta(days=6)
+    if (start_of_week.year, start_of_week.month) == (end_of_week.year, end_of_week.month):
+        return [(start_of_week, end_of_week)]
+    first_month_last = calendar.monthrange(start_of_week.year, start_of_week.month)[1]
+    first_month_end = date(start_of_week.year, start_of_week.month, first_month_last)
+    second_month_start = date(end_of_week.year, end_of_week.month, 1)
+    return [
+        (start_of_week, first_month_end),
+        (second_month_start, end_of_week),
+    ]
+
+
+def _extract_meal_cell(td: Any, campus_path: str, meal_time: str) -> Dict[str, str]:
+    """학식 표의 한 칸(td)에서 메뉴 이름과 가격을 추출합니다."""
+    pay_tag = td.find('p', class_='pay')
+    menu_name = ""
+
+    # 글로벌캠퍼스 '이벤트 데이' 특별 처리
+    event_day_tag = td.select_one('ul > li:nth-child(1) > strong.point')
+    if campus_path == "2" and event_day_tag and "** 이벤트 데이 **" in event_day_tag.get_text(strip=True):
+        # 이벤트 데이는 두 번째 li에 strong 태그 없이 메뉴가 있음
+        event_menu_li = td.select_one('ul > li:nth-child(2)')
+        if event_menu_li:
+            menu_name = event_menu_li.get_text(separator='\n', strip=True)
+    else:
+        # 일반적인 경우 (기존 로직)
+        # 일부 HTML은 <td class="menu"><li>...</li> 처럼 ul 없이 li만 옴
+        menu_items_li = td.select('ul > li')
+        if not menu_items_li:
+            menu_items_li = td.find_all('li', recursive=False)
+        if menu_items_li:
+            # strong.point 태그가 없을 때를 대비해 li 텍스트 전체를 폴백으로 사용
+            strong_texts = [s.get_text(strip=True) for s in td.select('li > strong.point')]
+            if strong_texts:
+                menu_name = '\n'.join(strong_texts)
+            else:
+                menu_name = '\n'.join(li.get_text(separator=' ', strip=True) for li in menu_items_li)
+        else:
+            # ul > li 구조가 없는 경우를 위한 폴백
+            if pay_tag:
+                pay_tag.decompose()
+            menu_name = td.get_text(separator='\n', strip=True)
+
+    price = pay_tag.get_text(strip=True) if pay_tag else ''
+
+    # 서울캠퍼스 조식에서 "방학중에는"을 "방학"으로 처리
+    if campus_path == "1" and "조식" in meal_time and "방학중에는" in menu_name:
+        menu_name = "방학"
+
+    # 메뉴가 없는 날도 빈 칸으로 남겨 월~토 인덱스가 밀리지 않게 한다
+    if "등록된 메뉴가" in menu_name or not menu_name.strip():
+        return {"name": "", "price": ""}
+
+    return {"name": menu_name, "price": price}
+
+
+def _fetch_meal_segment(
+    campus_path: str,
+    today: date,
+    seg_start: date,
+    seg_end: date,
+) -> Optional[List[Tuple[str, Dict[int, Dict[str, str]]]]]:
+    """한 달 구간의 학식 표를 요청해 (식사 이름, {요일인덱스(월=0..토=5): 메뉴}) 목록으로 돌려줍니다."""
+    try:
+        caf_id = "h101" if campus_path == "1" else "h203"
+        # payload 구성 (selDate는 공식 페이지가 보내는 값과 동일하게 유지)
+        payload = {
+            "selCafId": caf_id,
+            "selWeekFirstDay": seg_start.day,
+            "selWeekLastDay": seg_end.day,
+            "selYear": seg_start.year,
+            "selMonth": f"{seg_start.month:02d}",
+            "selDate": today.strftime("%Y%m%d"),
+        }
+
+        api_url = f"https://www.hufs.ac.kr/cafeteria/hufs/{campus_path}/getMenu.do"
+        response = requests.post(api_url, data=payload, headers=HEADERS, timeout=5)
+        response.raise_for_status()
+
+        soup = BeautifulSoup(response.text, 'html.parser')
+        table = soup.find('table')
+        if not table:
+            raise ValueError("학식 표를 찾을 수 없습니다.")
+
+        thead = table.find('thead')
+        header_scope = thead if thead is not None else table
+        date_spans = header_scope.select('th span.date')
+        if not date_spans:
+            raise ValueError("학식 머리글 날짜를 찾을 수 없습니다.")
+
+        header_dates: List[date] = []
+        for span in date_spans:
+            span_id = span.get('id') or ''
+            match = MEAL_DATE_ID_RE.match(span_id)
+            if not match:
+                raise ValueError(f"학식 머리글 날짜 형식이 올바르지 않습니다: {span_id}")
+            header_dates.append(date.fromisoformat(match.group(1)))
+
+        expected_dates = [
+            seg_start + timedelta(days=offset)
+            for offset in range((seg_end - seg_start).days + 1)
+        ]
+        if len(header_dates) != len(expected_dates) or set(header_dates) != set(expected_dates):
+            raise ValueError("학식 머리글 날짜가 요청한 날짜와 다릅니다.")
+
+        tbody = table.find('tbody')
+        if tbody is not None:
+            body_rows = tbody.find_all('tr')
+        else:
+            header_rows = {span.find_parent('tr') for span in date_spans}
+            body_rows = [row for row in table.find_all('tr') if row not in header_rows]
+
+        parsed_rows: List[Tuple[str, Dict[int, Dict[str, str]]]] = []
+        for row in body_rows:
+            th = row.find('th')
+            tds = row.find_all('td')
+            if not th:
+                raise ValueError("학식 행에 식사 이름이 없습니다.")
+            meal_time = th.get_text(strip=True)
+            if not meal_time:
+                raise ValueError("학식 행의 식사 이름이 비어 있습니다.")
+            if len(tds) != len(header_dates):
+                raise ValueError("학식 행의 칸 수가 날짜 수와 다릅니다.")
+
+            day_menus: Dict[int, Dict[str, str]] = {}
+            for col_date, td in zip(header_dates, tds):
+                if col_date.weekday() == 6:  # 일요일은 넣지 않는다
+                    continue
+                day_menus[col_date.weekday()] = _extract_meal_cell(td, campus_path, meal_time)
+
+            parsed_rows.append((meal_time, day_menus))
+
+        # 메뉴가 없는 주에도 "등록된 메뉴가 없습니다" 행은 온다. 식사 행이 없으면 점검·오류 페이지로 본다
+        if not parsed_rows:
+            raise ValueError("학식 표를 찾을 수 없습니다.")
+        return parsed_rows
+    except Exception as e:
+        print(f"Error crawling meals for campus {campus_path}:", str(e))
+        return None
+
+
 def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
     """HUFS 학식 API를 호출하여 이번 주 학식 메뉴를 가져옵니다."""
     try:
         kst = timezone(timedelta(hours=9))
         today = datetime.now(kst).date()
-        # 일요일 시작 주간 [start, end]
-        start_of_week = today - timedelta(days=(today.weekday() + 1) % 7)
-        end_of_week = start_of_week + timedelta(days=6)
-        # 웹사이트와 동일: selYear/selMonth는 «오늘» 달력 기준이며,
-        # 주간이 달을 넘기면 해당 월 구간과만 교집합(예: 3/29~4/4 주 → 3월에는 29~31일만 요청)
-        month_start = date(today.year, today.month, 1)
-        month_last = calendar.monthrange(today.year, today.month)[1]
-        month_end = date(today.year, today.month, month_last)
-        week_first = max(start_of_week, month_start)
-        week_last = min(end_of_week, month_end)
+        segments = _meal_week_segments(today)
 
-        # 캠퍼스별 식당 ID 설정
-        caf_id = "h101" if campus_path == "1" else "h203"
+        if len(segments) == 1:
+            seg_start, seg_end = segments[0]
+            segment_results = [_fetch_meal_segment(campus_path, today, seg_start, seg_end)]
+        else:
+            with ThreadPoolExecutor(max_workers=len(segments)) as pool:
+                futures = [
+                    pool.submit(_fetch_meal_segment, campus_path, today, seg_start, seg_end)
+                    for seg_start, seg_end in segments
+                ]
+                segment_results = [future.result() for future in futures]
 
-        # payload 구성 (selDate는 공식 페이지가 보내는 값과 동일하게 유지)
-        payload = {
-            "selCafId": caf_id,
-            "selWeekFirstDay": week_first.day,
-            "selWeekLastDay": week_last.day,
-            "selYear": today.year,
-            "selMonth": f"{today.month:02d}",
-            "selDate": today.strftime("%Y%m%d"),
-        }
+        if any(result is None for result in segment_results):
+            return None
 
-        # 3. 상세 헤더를 사용하여 요청
-        api_url = f"https://www.hufs.ac.kr/cafeteria/hufs/{campus_path}/getMenu.do"
-        response = requests.post(api_url, data=payload, headers=HEADERS, timeout=5)
-        response.raise_for_status()
-        
-        soup = BeautifulSoup(response.text, 'html.parser')
-        meal_rows = soup.find_all('tr')
-        
-        meals = []
-        for row in meal_rows:
-            th = row.find('th')
-            tds = row.find_all('td')
-            if not th or not tds: continue
+        merged: Dict[str, List[Dict[str, str]]] = {}
+        for segment_rows in segment_results:
+            for meal_time, day_menus in segment_rows:
+                if meal_time not in merged:
+                    merged[meal_time] = [{"name": "", "price": ""} for _ in range(6)]
+                row_menus = merged[meal_time]
+                for weekday_idx, menu in day_menus.items():
+                    row_menus[weekday_idx] = menu
 
-            meal_time = th.get_text(strip=True)
-            menus = []
-            for td in tds:
-                pay_tag = td.find('p', class_='pay')
-                menu_name = ""
-
-                # 글로벌캠퍼스 '이벤트 데이' 특별 처리
-                event_day_tag = td.select_one('ul > li:nth-child(1) > strong.point')
-                if campus_path == "2" and event_day_tag and "** 이벤트 데이 **" in event_day_tag.get_text(strip=True):
-                    # 이벤트 데이는 두 번째 li에 strong 태그 없이 메뉴가 있음
-                    event_menu_li = td.select_one('ul > li:nth-child(2)')
-                    if event_menu_li:
-                        menu_name = event_menu_li.get_text(separator='\n', strip=True)
-                else:
-                    # 일반적인 경우 (기존 로직)
-                    # 일부 HTML은 <td class="menu"><li>...</li> 처럼 ul 없이 li만 옴
-                    menu_items_li = td.select('ul > li')
-                    if not menu_items_li:
-                        menu_items_li = td.find_all('li', recursive=False)
-                    if menu_items_li:
-                        # strong.point 태그가 없을 때를 대비해 li 텍스트 전체를 폴백으로 사용
-                        strong_texts = [s.get_text(strip=True) for s in td.select('li > strong.point')]
-                        if strong_texts:
-                            menu_name = '\n'.join(strong_texts)
-                        else:
-                            menu_name = '\n'.join(li.get_text(separator=' ', strip=True) for li in menu_items_li)
-                    else:
-                        # ul > li 구조가 없는 경우를 위한 폴백
-                        if pay_tag: pay_tag.decompose()
-                        menu_name = td.get_text(separator='\n', strip=True)
-
-                price = pay_tag.get_text(strip=True) if pay_tag else ''
-                
-                # 서울캠퍼스 조식에서 "방학중에는"을 "방학"으로 처리
-                if campus_path == "1" and "조식" in meal_time and "방학중에는" in menu_name:
-                    menu_name = "방학"
-
-                # 메뉴가 없는 경우 제외
-                if "등록된 메뉴가" in menu_name or not menu_name.strip():
-                    continue
-                
-                menus.append({"name": menu_name, "price": price})
-            
-            meals.append({'time': meal_time, 'menus': menus})
-        # 메뉴가 없는 주에도 "등록된 메뉴가 없습니다" 행은 온다. 식사 행이 없으면 점검·오류 페이지로 본다
-        if not meals:
-            raise ValueError("학식 표를 찾을 수 없습니다.")
-        return meals
+        return [{"time": meal_time, "menus": menus} for meal_time, menus in merged.items()]
     except Exception as e:
         print(f"Error crawling meals for campus {campus_path}:", str(e))
         return None

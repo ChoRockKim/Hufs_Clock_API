@@ -3,6 +3,7 @@
 
 실행: uv run pytest
 """
+import calendar
 import json
 import socket
 import subprocess
@@ -10,7 +11,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.parse import quote
 
@@ -30,9 +31,51 @@ EMPTY_SCHEDULE_HTML = '<div id="timeTableList"><ul></ul></div>'
 NOTICE_HTML = """<table><tbody><tr>
 <td class="td-subject"><a href="/n/1"><strong>공지</strong></a></td>
 <td class="td-date">2026.12.30</td></tr></tbody></table>"""
-MEAL_HTML = """<table><tr><th>중식</th>
-<td><ul><li><strong class="point">김치알밥</strong></li></ul><p class="pay">4,000원</p></td></tr></table>"""
-NO_MEAL_HTML = "<table><tr><th>중식</th><td>등록된 메뉴가 없습니다.</td></tr></table>"
+EMPTY_MENU = {"name": "", "price": ""}
+KST = timezone(timedelta(hours=9))
+NORMAL_WEEK_NOON = datetime(2026, 12, 23, 12, 30, tzinfo=KST)  # 2026-12-20(일)~12-26(토)
+
+
+def render_meal_cell(cell):
+    """셀 정의를 실제 HUFS 학식 HTML <td>로 만든다."""
+    if cell is None:
+        return '<td class="no-menu">등록된 메뉴가<br>없습니다.</td>'
+    if isinstance(cell, str):
+        return cell
+    name, price = cell
+    return (
+        '<td class="menu"><ul>'
+        f'<li><strong class="point">{name}</strong></li>'
+        '</ul><p class="calorie"></p>'
+        f'<p class="pay">{price}</p></td>'
+    )
+
+
+def build_meal_table_html(dates, rows):
+    """실제 HUFS getMenu.do 응답 모양(thead 날짜 머리글 포함)의 학식 표 HTML을 만든다."""
+    header_cols = "".join(
+        f'<th scope="col"><span class="date" id="date_{d.isoformat()}">{d.strftime("%m/%d")}</span></th>'
+        for d in dates
+    )
+    body_rows = []
+    for meal_time_html, cells_by_date in rows:
+        tds = "".join(render_meal_cell(cells_by_date.get(d)) for d in dates)
+        body_rows.append(f"<tr><th>{meal_time_html}</th>{tds}</tr>")
+    return (
+        "<table>"
+        "<caption>메뉴 상세 - 요일/메뉴, 월,화,수,목,금,토</caption>"
+        f'<thead><tr><th scope="col">요일/메뉴</th>{header_cols}</tr></thead>'
+        f'<tbody>{"".join(body_rows)}</tbody>'
+        "</table>"
+    )
+
+
+_DEFAULT_WEEK_DATES = [date(2026, 12, d) for d in range(20, 27)]
+MEAL_HTML = build_meal_table_html(
+    _DEFAULT_WEEK_DATES,
+    [("중식", {date(2026, 12, 21): ("김치알밥", "4,000원")})],
+)
+NO_MEAL_HTML = build_meal_table_html(_DEFAULT_WEEK_DATES, [("중식", {})])
 MAINTENANCE_HTML = "<html><body>점검 중입니다</body></html>"
 MAINTENANCE_TABLE_HTML = "<table><tr><td>시스템 점검 중</td></tr></table>"
 
@@ -123,8 +166,9 @@ def net(monkeypatch):
 
 
 @pytest.fixture
-def school(net):
-    """학교 페이지 4개가 모두 정상인 상태."""
+def school(net, set_now):
+    """학교 페이지 4개가 모두 정상인 상태(한 달 안의 보통 주 2026-12-23 기준)."""
+    set_now(NORMAL_WEEK_NOON)
     net.routes = {"11360": SCHEDULE_HTML, "11281": NOTICE_HTML, "11282": NOTICE_HTML, "getMenu": MEAL_HTML}
     return net
 
@@ -154,7 +198,10 @@ def test_data_success_is_cached_and_keeps_shape(school, endpoint, meal_url):
     assert body["schedule"] == {"first_start": "03.02", "first_end": "06.21"}
     assert body["notices"] == [
         {"date": "2026.12.30", "title": "공지", "link": "https://www.hufs.ac.kr/n/1"}] * 2
-    assert body["meals"] == [{"time": "중식", "menus": [{"name": "김치알밥", "price": "4,000원"}]}]
+    assert body["meals"] == [{
+        "time": "중식",
+        "menus": [{"name": "김치알밥", "price": "4,000원"}, *([EMPTY_MENU] * 5)],
+    }]
     assert school.count(meal_url) == 1
 
 
@@ -203,7 +250,7 @@ def test_legitimately_empty_meals_are_cached(school, endpoint, meal_url):
     body, cache = call(endpoint)
 
     assert cache == DATA_CACHE
-    assert body["meals"] == [{"time": "중식", "menus": []}]
+    assert body["meals"] == [{"time": "중식", "menus": [EMPTY_MENU] * 6}]
 
 
 def test_pages_are_fetched_concurrently(school):
@@ -316,7 +363,6 @@ def test_library_failure_is_not_cached(net, failure):
 # /api/weather
 # ===============================================================================
 
-KST = timezone(timedelta(hours=9))
 NOON = datetime(2026, 12, 30, 12, 30, tzinfo=KST)
 
 
@@ -1204,3 +1250,679 @@ def test_a5_timetable_depts_wildcard_only_caches_one_hour(
     assert res.status_code == 200
     assert res.headers["cache-control"] == TIMETABLE_DEPTS_CACHE_HOUR
     assert res.json()[group] == [{"name": "전체", "code": code}]
+
+
+# ===============================================================================
+# 학식 요일 정렬·월말/연말 병합 (스토리 M1~M8)
+# ===============================================================================
+
+both_campuses_meals = pytest.mark.parametrize(
+    "endpoint, meal_url, caf_id",
+    [
+        (index.get_all_data, "/1/getMenu", "h101"),
+        (index.get_global_data, "/2/getMenu", "h203"),
+    ],
+    ids=["seoul", "global"],
+)
+
+
+def pick_by_extension(meal, target_date):
+    """확장이 오늘 메뉴를 고르는 방식 그대로 menus[요일 - 1](월=1..토=6)로 메뉴를 꺼낸다."""
+    weekday = target_date.isoweekday()  # 월=1 .. 토=6
+    assert 1 <= weekday <= 6
+    return meal["menus"][weekday - 1]
+
+
+def route_meals(school, rows_provider):
+    """요청한 연·월·날짜에 맞는 실제 모양 학식 표 HTML을 돌려주는 가짜 학교 응답기."""
+    def handler(url, **kwargs):
+        data = kwargs.get("data") or {}
+        year = int(data["selYear"])
+        month = int(data["selMonth"])
+        first_day = int(data["selWeekFirstDay"])
+        last_day = int(data["selWeekLastDay"])
+        last_of_month = calendar.monthrange(year, month)[1]
+        if first_day < 1 or last_day > last_of_month or first_day > last_day:
+            return "<table><thead><tr><th>요일/메뉴</th></tr></thead><tbody></tbody></table>"
+        dates = [date(year, month, day) for day in range(first_day, last_day + 1)]
+        result = rows_provider(year, month, dates, data)
+        if isinstance(result, (str, requests.Response, Exception)):
+            return result
+        return build_meal_table_html(dates, result)
+
+    school.routes["getMenu"] = handler
+    return school
+
+
+def get_meal_requests(school, meal_url):
+    return [req for req in school.requests if meal_url in req["url"]]
+
+
+# -------------------------------------------------------------------------------
+# M1. 보통 주: 월~토 6칸이 날짜와 맞고, 요청은 한 번이다
+# -------------------------------------------------------------------------------
+
+@both_campuses_meals
+def test_m1_normal_week_six_days_and_single_request(school, set_now, endpoint, meal_url, caf_id):
+    # When: 한 달 안에 들어가는 보통 주(2026-12-20 일 ~ 2026-12-26 토)의 수요일에 학식을 조회한다.
+    # Then: 학교 요청은 한 번만 나가고, 일요일은 제외되며 월~토 6칸이 날짜에 맞게 채워진다.
+    #       확장 방식(menus[요일 - 1])으로 월~토를 골랐을 때 각 날짜의 메뉴와 가격이 정확히 나온다.
+    # How: 시각을 2026-12-23 12:30 KST로 고정하고 일~토 7일에 서로 다른 메뉴를 둔 가짜 학교 응답으로
+    #      엔드포인트를 호출해 캐시 헤더, 요청 횟수·파라미터, 6칸 결과 및 확장 선택 결과를 검증한다.
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+    daily = {
+        date(2026, 12, 20): ("일요일제외메뉴", "1,000원"),
+        date(2026, 12, 21): ("월요김치알밥", "4,500원"),
+        date(2026, 12, 22): ("화요돈까스", "5,000원"),
+        date(2026, 12, 23): ("수요제육덮밥", "5,500원"),
+        date(2026, 12, 24): ("목요우동", "4,000원"),
+        date(2026, 12, 25): ("금요특식", "6,000원"),
+        date(2026, 12, 26): ("토요비빔밥", "4,800원"),
+    }
+    route_meals(school, lambda y, m, dates, data: [("중식(1)", daily)])
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    reqs = get_meal_requests(school, meal_url)
+    assert len(reqs) == 1
+    assert reqs[0]["data"] == {
+        "selCafId": caf_id,
+        "selWeekFirstDay": 20,
+        "selWeekLastDay": 26,
+        "selYear": 2026,
+        "selMonth": "12",
+        "selDate": "20261223",
+    }
+
+    assert len(body["meals"]) == 1
+    meal = body["meals"][0]
+    assert meal["time"] == "중식(1)"
+    assert len(meal["menus"]) == 6
+    for day_offset in range(6):
+        target = date(2026, 12, 21 + day_offset)
+        expected_name, expected_price = daily[target]
+        expected = {"name": expected_name, "price": expected_price}
+        assert meal["menus"][day_offset] == expected
+        assert pick_by_extension(meal, target) == expected
+
+
+@both_campuses_meals
+def test_m1_places_menus_by_header_date_not_column_order(school, set_now, endpoint, meal_url, caf_id):
+    # When: 학교 표가 요청한 날짜 7개를 포함하되 열 순서가 역순(토→일)으로 내려온다.
+    # Then: 칸의 순서가 아니라 표 머리글(<span class="date" id="date_...">) 날짜 기준으로 월~토 6칸에 배치된다.
+    # How: 2026-12-23 KST에 역순 열을 가진 HTML 표를 반환하도록 설정하고
+    #      menus[0..5]와 확장 선택 방식(menus[요일 - 1])이 각 날짜의 메뉴와 일치하는지 확인한다.
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+    daily = {
+        date(2026, 12, 20): ("일요일제외", "0원"),
+        date(2026, 12, 21): ("월메뉴", "4,100원"),
+        date(2026, 12, 22): ("화메뉴", "4,200원"),
+        date(2026, 12, 23): ("수메뉴", "4,300원"),
+        date(2026, 12, 24): ("목메뉴", "4,400원"),
+        date(2026, 12, 25): ("금메뉴", "4,500원"),
+        date(2026, 12, 26): ("토메뉴", "4,600원"),
+    }
+    route_meals(
+        school,
+        lambda y, m, dates, data: build_meal_table_html(list(reversed(dates)), [("중식", daily)]),
+    )
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    meal = body["meals"][0]
+    assert len(meal["menus"]) == 6
+    for day_offset in range(6):
+        target = date(2026, 12, 21 + day_offset)
+        expected_name, expected_price = daily[target]
+        assert pick_by_extension(meal, target) == {"name": expected_name, "price": expected_price}
+
+
+def test_m1_preserves_existing_menu_extraction_rules(school, set_now):
+    # When: 이벤트 데이(글로벌), 조식 "방학중에는"(서울), ul 없는 li만 있는 칸, "신정"/"운영없음"/"31일은 석식이 없습니다"가 포함된 표를 읽는다.
+    # Then: 기존 메뉴 이름·가격 추출 규칙이 그대로 유지되면서 각 날짜 칸에 정확히 들어간다.
+    # How: 2026-12-23 KST에서 서울·글로벌 각각 특수 HTML 칸이 섞인 실제 모양 표를 응답하게 하고
+    #      각 요일 칸의 name과 price를 확인한다.
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+
+    seoul_rows = [
+        (
+            "조식<br>(08:00<br> ~ <br>10:00)",
+            {
+                date(2026, 12, 21): (
+                    '<td class="menu"><ul><li><strong class="point">방학중에는 운영하지 않습니다</strong></li></ul>'
+                    '<p class="pay">1,000원</p></td>'
+                ),
+                date(2026, 12, 22): (
+                    '<td class="menu"><li><strong class="point">단독LI메뉴</strong></li>'
+                    '<p class="pay">3,500원</p></td>'
+                ),
+                date(2026, 12, 23): ("신정 ", ""),
+                date(2026, 12, 24): ("31일은 석식이 없습니다", ""),
+            },
+        ),
+    ]
+    route_meals(school, lambda y, m, dates, data: seoul_rows)
+    seoul_body, seoul_cache = call(index.get_all_data)
+    assert seoul_cache == DATA_CACHE
+    seoul_menus = seoul_body["meals"][0]["menus"]
+    assert seoul_menus == [
+        {"name": "방학", "price": "1,000원"},
+        {"name": "단독LI메뉴", "price": "3,500원"},
+        {"name": "신정", "price": ""},
+        {"name": "31일은 석식이 없습니다", "price": ""},
+        EMPTY_MENU,
+        EMPTY_MENU,
+    ]
+
+    global_rows = [
+        (
+            "일품<br>(10:30<br> ~ <br>14:30)",
+            {
+                date(2026, 12, 21): (
+                    '<td class="menu"><ul>'
+                    '<li><strong class="point">** 이벤트 데이 **</strong></li>'
+                    '<li>크리스마스 특식<br>치킨까스</li>'
+                    '</ul><p class="pay">6,000원</p></td>'
+                ),
+                date(2026, 12, 22): ("운영없음", "0"),
+                date(2026, 12, 23): (
+                    '<td class="menu"><li>울없는일반메뉴</li><p class="pay">4,500원</p></td>'
+                ),
+            },
+        ),
+    ]
+    route_meals(school, lambda y, m, dates, data: global_rows)
+    global_body, global_cache = call(index.get_global_data)
+    assert global_cache == DATA_CACHE
+    global_menus = global_body["meals"][0]["menus"]
+    assert global_menus == [
+        {"name": "크리스마스 특식\n치킨까스", "price": "6,000원"},
+        {"name": "운영없음", "price": "0"},
+        {"name": "울없는일반메뉴", "price": "4,500원"},
+        EMPTY_MENU,
+        EMPTY_MENU,
+        EMPTY_MENU,
+    ]
+
+
+# -------------------------------------------------------------------------------
+# M2. 연말연시: 2026-12-27(일)~2027-01-02(토) 어느 날에 봐도 결과가 같고 신정은 menus[4]
+# -------------------------------------------------------------------------------
+
+@both_campuses_meals
+def test_m2_year_end_week_identical_every_day_and_new_year_at_index_4(
+    school, set_now, endpoint, meal_url, caf_id
+):
+    # When: 연말연시 주(2026-12-27 일 ~ 2027-01-02 토)의 7일 중 어느 날에 학식을 조회한다.
+    # Then: 7일 모두 동일한 6칸 결과가 나오고 금요일 "신정"은 menus[4]에 있다.
+    #       매번 2026-12(27~31)와 2027-01(1~2) 두 요청이 올바른 연·월·날짜·selDate로 나간다.
+    # How: 2026-12-27부터 2027-01-02까지 하루씩 시각을 고정해 호출하면서 두 요청 파라미터,
+    #      7일 간 결과 동일성, menus[4] == "신정", 확장 방식(menus[요일 - 1]) 선택 결과를 검증한다.
+    lunch_by_date = {
+        date(2026, 12, 28): ("김치알밥", "4,500원"),
+        date(2026, 12, 29): ("치즈돈까스", "5,000원"),
+        date(2026, 12, 30): ("부대찌개", "5,500원"),
+        date(2026, 12, 31): ("떡국", "5,000원"),
+        date(2027, 1, 1): ("신정 ", ""),
+        date(2027, 1, 2): None,
+    }
+    dinner_by_date = {
+        date(2026, 12, 28): ("제육볶음", "5,000원"),
+        date(2026, 12, 29): ("닭갈비", "5,000원"),
+        date(2026, 12, 30): ("순두부찌개", "4,500원"),
+        date(2026, 12, 31): ("31일은 석식이 없습니다", ""),
+        date(2027, 1, 1): ("신정 ", ""),
+        date(2027, 1, 2): None,
+    }
+    route_meals(
+        school,
+        lambda y, m, dates, data: [
+            ("중식(1)", lunch_by_date),
+            ("석식", dinner_by_date),
+        ],
+    )
+
+    expected_meals = [
+        {
+            "time": "중식(1)",
+            "menus": [
+                {"name": "김치알밥", "price": "4,500원"},
+                {"name": "치즈돈까스", "price": "5,000원"},
+                {"name": "부대찌개", "price": "5,500원"},
+                {"name": "떡국", "price": "5,000원"},
+                {"name": "신정", "price": ""},
+                EMPTY_MENU,
+            ],
+        },
+        {
+            "time": "석식",
+            "menus": [
+                {"name": "제육볶음", "price": "5,000원"},
+                {"name": "닭갈비", "price": "5,000원"},
+                {"name": "순두부찌개", "price": "4,500원"},
+                {"name": "31일은 석식이 없습니다", "price": ""},
+                {"name": "신정", "price": ""},
+                EMPTY_MENU,
+            ],
+        },
+    ]
+
+    week_dates = [date(2026, 12, 27) + timedelta(days=i) for i in range(7)]
+    results_by_day = []
+    for current in week_dates:
+        school.calls.clear()
+        school.requests.clear()
+        set_now(datetime(current.year, current.month, current.day, 12, 0, tzinfo=KST))
+
+        body, cache = call(endpoint)
+
+        assert cache == DATA_CACHE
+        assert body["meals"] == expected_meals
+        results_by_day.append(body["meals"])
+
+        # 금요일(2027-01-01) "신정"은 menus[4]
+        assert body["meals"][0]["menus"][4] == {"name": "신정", "price": ""}
+        for day_offset in range(6):
+            target = date(2026, 12, 28) + timedelta(days=day_offset)
+            assert pick_by_extension(body["meals"][0], target) == expected_meals[0]["menus"][day_offset]
+            assert pick_by_extension(body["meals"][1], target) == expected_meals[1]["menus"][day_offset]
+
+        reqs = get_meal_requests(school, meal_url)
+        assert len(reqs) == 2
+        sent_payloads = sorted(
+            (req["data"] for req in reqs),
+            key=lambda d: (d["selYear"], d["selMonth"]),
+        )
+        assert sent_payloads == [
+            {
+                "selCafId": caf_id,
+                "selWeekFirstDay": 27,
+                "selWeekLastDay": 31,
+                "selYear": 2026,
+                "selMonth": "12",
+                "selDate": current.strftime("%Y%m%d"),
+            },
+            {
+                "selCafId": caf_id,
+                "selWeekFirstDay": 1,
+                "selWeekLastDay": 2,
+                "selYear": 2027,
+                "selMonth": "01",
+                "selDate": current.strftime("%Y%m%d"),
+            },
+        ]
+
+    assert all(meals == results_by_day[0] for meals in results_by_day)
+
+
+@both_campuses_meals
+def test_m2_cross_month_requests_run_concurrently(school, set_now, endpoint, meal_url, caf_id):
+    # When: 두 달에 걸친 연말연시 주(2026-12-30)에 학식을 조회한다.
+    # Then: 12월과 1월 두 요청이 동시에 전송되어 둘 다 성공하고 캐시된다.
+    # How: getMenu 핸들러 안에 Barrier(2)를 두어 순차 실행이면 타임아웃으로 실패하게 만든다.
+    set_now(datetime(2026, 12, 30, 12, 0, tzinfo=KST))
+    barrier = threading.Barrier(2, timeout=5)
+
+    def concurrent_rows(y, m, dates, data):
+        barrier.wait()
+        return [("중식", {date(2027, 1, 1): ("신정", "")})]
+
+    route_meals(school, concurrent_rows)
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert body["meals"][0]["menus"][4] == {"name": "신정", "price": ""}
+
+
+# -------------------------------------------------------------------------------
+# M3. 1일이 주 중간인 주(2026-09-27~10-03), 일요일만 지난달(2027-01-31~02-06), 토요일만 다음 달(2026-07-26~08-01)
+# -------------------------------------------------------------------------------
+
+@both_campuses_meals
+@pytest.mark.parametrize("check_dates, expected_segments, week_monday", [
+    pytest.param(
+        (date(2026, 9, 30), date(2026, 10, 1)),
+        [(2026, "09", 27, 30), (2026, "10", 1, 3)],
+        date(2026, 9, 28),
+        id="midweek-sep-oct",
+    ),
+    pytest.param(
+        (date(2027, 1, 31), date(2027, 2, 2)),
+        [(2027, "01", 31, 31), (2027, "02", 1, 6)],
+        date(2027, 2, 1),
+        id="sunday-only-prev-month-jan-feb",
+    ),
+    pytest.param(
+        (date(2026, 7, 31), date(2026, 8, 1)),
+        [(2026, "07", 26, 31), (2026, "08", 1, 1)],
+        date(2026, 7, 27),
+        id="saturday-only-next-month-jul-aug",
+    ),
+])
+def test_m3_other_cross_month_boundaries(
+    school, set_now, endpoint, meal_url, caf_id, check_dates, expected_segments, week_monday
+):
+    # When: 1일이 주 중간인 주(9/27~10/3), 일요일만 지난달인 주(1/31~2/6), 토요일만 다음 달인 주(7/26~8/1)를
+    #       월말과 월초 양쪽 날짜에서 각각 조회한다.
+    # Then: 달마다 한 번씩 두 요청이 올바른 연·월·날짜로 나가고, 월말·월초 결과가 동일하며
+    #       확장 방식(menus[요일 - 1])으로 월~토를 고를 때 모든 날짜의 메뉴가 정확히 맞는다.
+    # How: 각 주의 일~토 7일에 날짜별 고유 메뉴를 두고 월말/월초 두 날짜로 시각을 고정해
+    #      전송된 두 요청 파라미터와 6칸 병합 결과를 검증한다.
+    week_sunday = week_monday - timedelta(days=1)
+    daily = {
+        week_sunday + timedelta(days=i): (f"메뉴_{(week_sunday + timedelta(days=i)).isoformat()}", f"{4000 + i * 100}원")
+        for i in range(7)
+    }
+    route_meals(school, lambda y, m, dates, data: [("중식", daily)])
+
+    expected_menus = [
+        {"name": daily[week_monday + timedelta(days=i)][0], "price": daily[week_monday + timedelta(days=i)][1]}
+        for i in range(6)
+    ]
+
+    for current in check_dates:
+        school.calls.clear()
+        school.requests.clear()
+        set_now(datetime(current.year, current.month, current.day, 12, 0, tzinfo=KST))
+
+        body, cache = call(endpoint)
+
+        assert cache == DATA_CACHE
+        assert body["meals"] == [{"time": "중식", "menus": expected_menus}]
+        for i in range(6):
+            target = week_monday + timedelta(days=i)
+            assert pick_by_extension(body["meals"][0], target) == expected_menus[i]
+
+        reqs = get_meal_requests(school, meal_url)
+        assert len(reqs) == 2
+        sent_segments = sorted(
+            (req["data"]["selYear"], req["data"]["selMonth"], req["data"]["selWeekFirstDay"], req["data"]["selWeekLastDay"])
+            for req in reqs
+        )
+        assert sent_segments == expected_segments
+        assert all(req["data"]["selCafId"] == caf_id for req in reqs)
+        assert all(req["data"]["selDate"] == current.strftime("%Y%m%d") for req in reqs)
+
+
+# -------------------------------------------------------------------------------
+# M4. 월요일만 빈 주, 주 중간만 빈 주: 뒤 요일이 당겨지지 않는다
+# -------------------------------------------------------------------------------
+
+@both_campuses_meals
+@pytest.mark.parametrize("empty_offsets", [
+    pytest.param({0}, id="monday-only-empty"),
+    pytest.param({2, 3}, id="midweek-wed-thu-empty"),
+])
+def test_m4_empty_days_do_not_shift_following_days(
+    school, set_now, endpoint, meal_url, caf_id, empty_offsets
+):
+    # When: 월요일만 "등록된 메뉴가 없습니다"이거나 주 중간(수·목)만 빈 주를 조회한다.
+    # Then: 빈 요일 자리에는 {"name": "", "price": ""}가 들어가고 뒤 요일 메뉴가 앞으로 당겨지지 않는다.
+    # How: 2026-12-23 KST 기준으로 지정한 요일만 빈 칸(None)으로 두고 나머지 요일에 고유 메뉴를 배치해
+    #      6칸 전체와 확장 선택 방식(menus[요일 - 1]) 결과를 확인한다.
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+    week_monday = date(2026, 12, 21)
+    daily = {}
+    expected_menus = []
+    for offset in range(6):
+        target = week_monday + timedelta(days=offset)
+        if offset in empty_offsets:
+            daily[target] = None
+            expected_menus.append(EMPTY_MENU)
+        else:
+            daily[target] = (f"메뉴_{offset}", f"{4500 + offset * 100}원")
+            expected_menus.append({"name": f"메뉴_{offset}", "price": f"{4500 + offset * 100}원"})
+
+    route_meals(school, lambda y, m, dates, data: [("중식", daily)])
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert body["meals"] == [{"time": "중식", "menus": expected_menus}]
+    for offset in range(6):
+        target = week_monday + timedelta(days=offset)
+        assert pick_by_extension(body["meals"][0], target) == expected_menus[offset]
+
+
+# -------------------------------------------------------------------------------
+# M5. 전부 빈 주: 6칸이 모두 빈 값이고 정상 캐시된다
+# -------------------------------------------------------------------------------
+
+@both_campuses_meals
+@pytest.mark.parametrize("now", [
+    pytest.param(datetime(2026, 12, 23, 12, 30, tzinfo=KST), id="normal-week"),
+    pytest.param(datetime(2026, 12, 30, 12, 30, tzinfo=KST), id="cross-month-week"),
+])
+def test_m5_all_empty_week_returns_six_empty_menus_and_caches(
+    school, set_now, endpoint, meal_url, caf_id, now
+):
+    # When: 한 주 전체(보통 주 또는 월말·월초 주)가 모든 식사 행에서 "등록된 메뉴가 없습니다"로 온다.
+    # Then: 실패가 아니라 정상 응답(DATA_CACHE)이며 각 식사 행의 menus는 빈 값 6칸이다.
+    # How: 모든 칸을 <td class="no-menu">로 채운 표를 응답하게 하고 캐시 헤더와 6칸 빈 값을 검증한다.
+    set_now(now)
+    route_meals(school, lambda y, m, dates, data: [("조식", {}), ("중식", {})])
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert body["meals"] == [
+        {"time": "조식", "menus": [EMPTY_MENU] * 6},
+        {"time": "중식", "menus": [EMPTY_MENU] * 6},
+    ]
+    week_monday = now.date() - timedelta(days=(now.date().weekday() + 1) % 7) + timedelta(days=1)
+    for meal in body["meals"]:
+        for offset in range(6):
+            assert pick_by_extension(meal, week_monday + timedelta(days=offset)) == EMPTY_MENU
+
+
+# -------------------------------------------------------------------------------
+# M6. 두 요청 중 앞이나 뒤 하나가 실패하면 meals: [], no-store이고 공지·학사일정은 유지
+# -------------------------------------------------------------------------------
+
+def _build_broken_meal_response(kind, dates):
+    if kind == "connection_error":
+        return requests.ConnectionError("연결 실패")
+    if kind == "http_500":
+        return fake_response("서버 오류", 500)
+    if kind == "maintenance":
+        return MAINTENANCE_HTML
+    if kind == "missing_header_dates":
+        tds = "".join('<td class="no-menu">등록된 메뉴가<br>없습니다.</td>' for _ in dates)
+        return f"<table><thead><tr><th>요일/메뉴</th></tr></thead><tbody><tr><th>중식</th>{tds}</tr></tbody></table>"
+    if kind == "date_mismatch":
+        wrong_dates = [d - timedelta(days=7) for d in dates]
+        return build_meal_table_html(wrong_dates, [("중식", {})])
+    if kind == "cell_count_mismatch":
+        header_cols = "".join(
+            f'<th scope="col"><span class="date" id="date_{d.isoformat()}">{d.strftime("%m/%d")}</span></th>'
+            for d in dates
+        )
+        fewer_tds = "".join('<td class="no-menu">등록된 메뉴가<br>없습니다.</td>' for _ in dates[:-1])
+        return (
+            f'<table><thead><tr><th scope="col">요일/메뉴</th>{header_cols}</tr></thead>'
+            f'<tbody><tr><th>중식</th>{fewer_tds}</tr></tbody></table>'
+        )
+    if kind == "no_meal_rows":
+        return build_meal_table_html(dates, [])
+    raise ValueError(kind)
+
+
+@both_campuses_meals
+@pytest.mark.parametrize("failed_side", ["first", "second"])
+@pytest.mark.parametrize("failure_kind", [
+    "connection_error",
+    "http_500",
+    "maintenance",
+    "missing_header_dates",
+    "date_mismatch",
+    "cell_count_mismatch",
+    "no_meal_rows",
+])
+def test_m6_partial_cross_month_failure_returns_empty_no_store_and_keeps_rest(
+    school, set_now, endpoint, meal_url, caf_id, failed_side, failure_kind
+):
+    # When: 두 달에 걸친 주(2026-12-27~2027-01-02)에서 앞 달(12월) 또는 뒷 달(1월) 요청 중 하나만 실패한다.
+    # Then: 반쪽 식단을 내보내지 않고 meals는 [], Cache-Control은 no-store이며
+    #       학사일정과 공지 2종은 그대로 온다. 이후 복구되면 다음 요청에서 정상 캐시된다.
+    # How: 2026-12-30 KST로 고정하고 앞/뒤 달 중 하나에만 지정 실패(연결 실패·5xx·점검·머리글 누락·
+    #      날짜 불일치·칸 수 불일치·행 없음)를 주입해 응답과 캐시 헤더, 복구 후 재시도를 검증한다.
+    set_now(datetime(2026, 12, 30, 12, 0, tzinfo=KST))
+    failed_month = 12 if failed_side == "first" else 1
+
+    def provider(y, m, dates, data):
+        if m == failed_month:
+            return _build_broken_meal_response(failure_kind, dates)
+        return [("중식", {date(2026, 12, 28): ("김치알밥", "4,500원"), date(2027, 1, 1): ("신정", "")})]
+
+    route_meals(school, provider)
+
+    body, cache = call(endpoint)
+
+    assert cache == NO_STORE
+    assert body["meals"] == []
+    assert body["schedule"] == {"first_start": "03.02", "first_end": "06.21"}
+    assert len(body["notices"]) == 2
+
+    # 복구 후 다음 요청은 정상 응답·캐시된다
+    route_meals(
+        school,
+        lambda y, m, dates, data: [("중식", {date(2026, 12, 28): ("김치알밥", "4,500원"), date(2027, 1, 1): ("신정", "")})],
+    )
+    recovered, recovered_cache = call(endpoint)
+    assert recovered_cache == DATA_CACHE
+    assert recovered["meals"][0]["menus"][0] == {"name": "김치알밥", "price": "4,500원"}
+    assert recovered["meals"][0]["menus"][4] == {"name": "신정", "price": ""}
+
+
+# -------------------------------------------------------------------------------
+# M7. 한쪽 달에만 있는 식사 행과 순서
+# -------------------------------------------------------------------------------
+
+@both_campuses_meals
+def test_m7_one_sided_meal_rows_and_school_order_preserved(
+    school, set_now, endpoint, meal_url, caf_id
+):
+    # When: 두 달에 걸친 주에서 어떤 식사 행은 12월에만 있고 다른 식사 행은 1월에만 있으며,
+    #       식사 이름 순서는 가나다순이 아니다.
+    # Then: 양쪽 달의 식사 행을 th 이름으로 합치되 한쪽 달에만 있는 행도 버리지 않고 없는 날은 빈 칸으로 채운다.
+    #       행 순서는 학교가 준 순서를 그대로 따른다.
+    # How: 2026-12에는 [중식(1), 연말특식, 조식], 2027-01에는 [중식(1), 조식, 신년특식]을 반환하게 하고
+    #      결과 행 순서와 각 행의 월~토 6칸, 확장 선택 방식(menus[요일 - 1]) 결과를 검증한다.
+    set_now(datetime(2026, 12, 30, 12, 0, tzinfo=KST))
+
+    def provider(y, m, dates, data):
+        if (y, m) == (2026, 12):
+            return [
+                ("중식(1)", {date(2026, 12, 28): ("12월중식", "4,500원")}),
+                ("연말특식", {date(2026, 12, 31): ("연말스테이크", "7,000원")}),
+                ("조식", {date(2026, 12, 29): ("12월조식", "1,000원")}),
+            ]
+        return [
+            ("중식(1)", {date(2027, 1, 1): ("1월중식", "4,500원")}),
+            ("조식", {date(2027, 1, 2): ("1월조식", "1,000원")}),
+            ("신년특식", {date(2027, 1, 1): ("신년떡국", "6,000원")}),
+        ]
+
+    route_meals(school, provider)
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert [m["time"] for m in body["meals"]] == ["중식(1)", "연말특식", "조식", "신년특식"]
+
+    by_time = {m["time"]: m for m in body["meals"]}
+    assert by_time["중식(1)"]["menus"] == [
+        {"name": "12월중식", "price": "4,500원"},
+        EMPTY_MENU,
+        EMPTY_MENU,
+        EMPTY_MENU,
+        {"name": "1월중식", "price": "4,500원"},
+        EMPTY_MENU,
+    ]
+    assert by_time["연말특식"]["menus"] == [
+        EMPTY_MENU,
+        EMPTY_MENU,
+        EMPTY_MENU,
+        {"name": "연말스테이크", "price": "7,000원"},
+        EMPTY_MENU,
+        EMPTY_MENU,
+    ]
+    assert by_time["조식"]["menus"] == [
+        EMPTY_MENU,
+        {"name": "12월조식", "price": "1,000원"},
+        EMPTY_MENU,
+        EMPTY_MENU,
+        EMPTY_MENU,
+        {"name": "1월조식", "price": "1,000원"},
+    ]
+    assert by_time["신년특식"]["menus"] == [
+        EMPTY_MENU,
+        EMPTY_MENU,
+        EMPTY_MENU,
+        EMPTY_MENU,
+        {"name": "신년떡국", "price": "6,000원"},
+        EMPTY_MENU,
+    ]
+
+    assert pick_by_extension(by_time["연말특식"], date(2026, 12, 31)) == {"name": "연말스테이크", "price": "7,000원"}
+    assert pick_by_extension(by_time["연말특식"], date(2027, 1, 1)) == EMPTY_MENU
+    assert pick_by_extension(by_time["신년특식"], date(2026, 12, 31)) == EMPTY_MENU
+    assert pick_by_extension(by_time["신년특식"], date(2027, 1, 1)) == {"name": "신년떡국", "price": "6,000원"}
+
+
+# -------------------------------------------------------------------------------
+# M8. 한국 시간 토요일에서 일요일로 넘어가는 순간(UTC와 날짜가 다름)에 주가 바뀐다
+# -------------------------------------------------------------------------------
+
+@both_campuses_meals
+def test_m8_kst_saturday_to_sunday_rollover_changes_week(
+    school, set_now, endpoint, meal_url, caf_id
+):
+    # When: UTC는 아직 토요일(2026-12-26)이지만 KST가 토요일 23:59:59에서 일요일 00:00:00으로 넘어간다.
+    # Then: KST 토요일 23:59:59에는 이전 주(12/20~12/26) 1건만 요청하고,
+    #       KST 일요일 00:00:00이 되는 순간(UTC는 2026-12-26 15:00:00) 새 주(12/27~01/02) 2건으로 바뀐다.
+    # How: UTC 시각 2026-12-26 14:59:59와 15:00:00으로 각각 시각을 고정해 요청 구간과 메뉴 결과를 확인한다.
+    daily = {
+        date(2026, 12, 21): ("지난주월요메뉴", "4,000원"),
+        date(2026, 12, 28): ("새주월요메뉴", "4,500원"),
+        date(2027, 1, 1): ("신정", ""),
+    }
+    route_meals(school, lambda y, m, dates, data: [("중식", daily)])
+
+    # 2026-12-26 14:59:59 UTC == 2026-12-26 23:59:59 KST (토)
+    set_now(datetime(2026, 12, 26, 14, 59, 59, tzinfo=timezone.utc))
+    before_body, before_cache = call(endpoint)
+    assert before_cache == DATA_CACHE
+    before_reqs = get_meal_requests(school, meal_url)
+    assert len(before_reqs) == 1
+    assert before_reqs[0]["data"] == {
+        "selCafId": caf_id,
+        "selWeekFirstDay": 20,
+        "selWeekLastDay": 26,
+        "selYear": 2026,
+        "selMonth": "12",
+        "selDate": "20261226",
+    }
+    assert pick_by_extension(before_body["meals"][0], date(2026, 12, 21)) == {"name": "지난주월요메뉴", "price": "4,000원"}
+
+    # 2026-12-26 15:00:00 UTC == 2026-12-27 00:00:00 KST (일, UTC는 아직 토요일)
+    school.calls.clear()
+    school.requests.clear()
+    set_now(datetime(2026, 12, 26, 15, 0, 0, tzinfo=timezone.utc))
+    after_body, after_cache = call(endpoint)
+    assert after_cache == DATA_CACHE
+    after_reqs = get_meal_requests(school, meal_url)
+    assert len(after_reqs) == 2
+    sent_segments = sorted(
+        (req["data"]["selYear"], req["data"]["selMonth"], req["data"]["selWeekFirstDay"], req["data"]["selWeekLastDay"], req["data"]["selDate"])
+        for req in after_reqs
+    )
+    assert sent_segments == [
+        (2026, "12", 27, 31, "20261227"),
+        (2027, "01", 1, 2, "20261227"),
+    ]
+    assert pick_by_extension(after_body["meals"][0], date(2026, 12, 28)) == {"name": "새주월요메뉴", "price": "4,500원"}
+    assert pick_by_extension(after_body["meals"][0], date(2027, 1, 1)) == {"name": "신정", "price": ""}
