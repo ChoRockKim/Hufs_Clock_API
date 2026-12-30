@@ -11,8 +11,9 @@ from typing import List, Dict, Any, Union
 from pydantic import BaseModel
 import json
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from urllib.parse import unquote
 from typing import Dict, Optional, List
 
@@ -146,22 +147,41 @@ NO_STORE = "no-store"  # 실패한 응답
 # 학사일정은 거의 바뀌지 않으므로 인스턴스 메모리에 하루 보관한다.
 SCHEDULE_TTL_SECONDS = 24 * 60 * 60
 _schedule_cache: Dict[str, Any] = {"value": None, "expires_at": 0.0}
+_schedule_lock = threading.Lock()
+_schedule_inflight: Optional[Future] = None  # 지금 진행 중인 크롤링. 동시에 온 요청은 이 결과를 함께 쓴다
 
 # ===============================================================================
 # 2. 크롤링 함수
-# 실패하면 None 을 돌려준다. 빈 목록([])·빈 딕셔너리({})는 "정상인데 내용이 없음"을 뜻한다.
+# 실패하면 None 을 돌려준다. 페이지는 왔지만 읽을 내용이 하나도 없는 경우(점검·오류 페이지)도 실패다.
+# 방학처럼 학식이 없는 주는 식사 행의 menus 가 빈 목록으로 오며, 이것은 정상이다.
 # ===============================================================================
 
 def get_schedule() -> Optional[Dict[str, str]]:
     """보관해 둔 학사일정을 돌려주고, 없거나 하루가 지났으면 새로 크롤링합니다."""
-    if _schedule_cache["value"] and time.time() < _schedule_cache["expires_at"]:
-        return dict(_schedule_cache["value"])
+    global _schedule_inflight
+    with _schedule_lock:
+        if _schedule_cache["value"] and time.time() < _schedule_cache["expires_at"]:
+            return dict(_schedule_cache["value"])
+        inflight = _schedule_inflight
+        is_owner = inflight is None
+        if is_owner:
+            inflight = _schedule_inflight = Future()
 
-    schedule = crawl_schedule()
-    # 실패(None)했거나 비어 있으면 보관하지 않고 다음 요청에서 다시 시도한다
-    if schedule:
-        _schedule_cache["value"] = dict(schedule)
-        _schedule_cache["expires_at"] = time.time() + SCHEDULE_TTL_SECONDS
+    if not is_owner:
+        schedule = inflight.result()
+        return dict(schedule) if schedule else None
+
+    schedule = None
+    try:
+        schedule = crawl_schedule()
+    finally:
+        # 실패(None)하면 보관하지 않고 다음 요청에서 다시 시도한다
+        with _schedule_lock:
+            if schedule:
+                _schedule_cache["value"] = dict(schedule)
+                _schedule_cache["expires_at"] = time.time() + SCHEDULE_TTL_SECONDS
+            _schedule_inflight = None
+        inflight.set_result(schedule)
     return schedule
 
 def crawl_schedule() -> Optional[Dict[str, str]]:
@@ -179,7 +199,10 @@ def crawl_schedule() -> Optional[Dict[str, str]]:
         if not content_wrap:
             raise ValueError("학사일정 콘텐츠 영역을 찾을 수 없습니다.")
         
-        return _extract_schedule_dates(content_wrap.find_all('li'))
+        schedule_dates = _extract_schedule_dates(content_wrap.find_all('li'))
+        if not schedule_dates:
+            raise ValueError("학사일정 날짜를 하나도 찾을 수 없습니다.")
+        return schedule_dates
 
     except Exception as e:
         print("Error crawling schedule:", str(e))
@@ -280,9 +303,6 @@ def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
         
         soup = BeautifulSoup(response.text, 'html.parser')
         meal_rows = soup.find_all('tr')
-        # 메뉴가 없는 주에도 "등록된 메뉴가 없습니다" 표는 온다. 표 자체가 없으면 점검·오류 페이지로 본다
-        if not meal_rows:
-            raise ValueError("학식 표를 찾을 수 없습니다.")
         
         meals = []
         for row in meal_rows:
@@ -334,6 +354,9 @@ def _crawl_meals_by_campus(campus_path: str) -> Optional[List[Dict[str, Any]]]:
                 menus.append({"name": menu_name, "price": price})
             
             meals.append({'time': meal_time, 'menus': menus})
+        # 메뉴가 없는 주에도 "등록된 메뉴가 없습니다" 행은 온다. 식사 행이 없으면 점검·오류 페이지로 본다
+        if not meals:
+            raise ValueError("학식 표를 찾을 수 없습니다.")
         return meals
     except Exception as e:
         print(f"Error crawling meals for campus {campus_path}:", str(e))
@@ -586,8 +609,9 @@ def get_weather(response: Response, campus: str = Query("SEOUL")):
                 if not tmx_found:
                     print(f"[DEBUG] TMX not found. Available candidates: {tmx_candidates}")
         
-        # 실황 기온이나 예보가 빠진 채 "-" 로 채워진 응답은 캐시하지 않는다
-        if has_forecast and result['temp'] != "-":
+        # 실황 기온이나 예보가 빠진 응답은 캐시하지 않는다
+        has_temp = result['temp'] is not None and str(result['temp']).strip() not in ("", "-")
+        if has_forecast and has_temp:
             response.headers["Cache-Control"] = CACHE_WEATHER
 
         return {

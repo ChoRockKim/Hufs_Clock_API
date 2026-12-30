@@ -8,6 +8,8 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -30,6 +32,7 @@ MEAL_HTML = """<table><tr><th>중식</th>
 <td><ul><li><strong class="point">김치알밥</strong></li></ul><p class="pay">4,000원</p></td></tr></table>"""
 NO_MEAL_HTML = "<table><tr><th>중식</th><td>등록된 메뉴가 없습니다.</td></tr></table>"
 MAINTENANCE_HTML = "<html><body>점검 중입니다</body></html>"
+MAINTENANCE_TABLE_HTML = "<table><tr><td>시스템 점검 중</td></tr></table>"
 
 NO_STORE = "no-store"
 DATA_CACHE = "public, max-age=0, s-maxage=1800, stale-while-revalidate=1800"
@@ -160,6 +163,26 @@ def test_data_failure_is_not_cached_and_rest_survives(school, endpoint, meal_url
 
 
 @both_campuses
+def test_schedule_without_dates_is_not_cached(school, endpoint, meal_url):
+    school.routes["11360"] = EMPTY_SCHEDULE_HTML
+
+    body, cache = call(endpoint)
+
+    assert cache == NO_STORE
+    assert body["schedule"] == {}
+
+
+@both_campuses
+def test_meal_table_without_meal_rows_is_not_cached(school, endpoint, meal_url):
+    school.routes["getMenu"] = MAINTENANCE_TABLE_HTML
+
+    body, cache = call(endpoint)
+
+    assert cache == NO_STORE
+    assert body["meals"] == []
+
+
+@both_campuses
 def test_legitimately_empty_meals_are_cached(school, endpoint, meal_url):
     school.routes["getMenu"] = NO_MEAL_HTML
 
@@ -217,6 +240,36 @@ def test_failed_or_empty_schedule_is_not_kept(school, bad):
     assert "first_start" in body["schedule"]
 
 
+def get_schedule_concurrently(school, requests_count=12):
+    """요청이 한꺼번에 들어오고, 그동안 첫 크롤링이 아직 끝나지 않은 상황을 만든다."""
+    start = threading.Barrier(requests_count, timeout=5)
+    school.before_answer = lambda: time.sleep(0.3)
+
+    def request(_):
+        start.wait()
+        return index.get_schedule()
+
+    with ThreadPoolExecutor(requests_count) as pool:
+        return list(pool.map(request, range(requests_count)))
+
+
+def test_concurrent_requests_crawl_schedule_once(school):
+    results = get_schedule_concurrently(school)
+
+    assert school.count("11360") == 1
+    assert results == [{"first_start": "03.02", "first_end": "06.21"}] * 12
+
+
+def test_concurrent_failure_is_shared_and_next_request_retries(school):
+    school.routes["11360"] = requests.Timeout()
+    assert get_schedule_concurrently(school) == [None] * 12
+    assert school.count("11360") == 1
+
+    school.routes["11360"] = SCHEDULE_HTML
+    assert index.get_schedule() == {"first_start": "03.02", "first_end": "06.21"}
+    assert school.count("11360") == 2
+
+
 # ===============================================================================
 # /api/library
 # ===============================================================================
@@ -257,14 +310,15 @@ CURRENT_WEATHER = weather_json([{"category": "T1H", "obsrValue": "3"}])
 NO_WEATHER_DATA = '{"response": {"header": {"resultCode": "03"}}}'
 
 
-def test_weather_success(net):
+def forecast_json():
     tomorrow = (datetime.now(timezone(timedelta(hours=9))) + timedelta(days=1)).strftime("%Y%m%d")
-    net.routes = {
-        "getUltraSrtNcst": CURRENT_WEATHER,
-        "getVilageFcst": weather_json([
-            {"category": category, "fcstDate": tomorrow, "fcstTime": "0600", "fcstValue": value}
-            for category, value in (("SKY", "1"), ("TMN", "-2"), ("TMX", "5"))]),
-    }
+    return weather_json([
+        {"category": category, "fcstDate": tomorrow, "fcstTime": "0600", "fcstValue": value}
+        for category, value in (("SKY", "1"), ("TMN", "-2"), ("TMX", "5"))])
+
+
+def test_weather_success(net):
+    net.routes = {"getUltraSrtNcst": CURRENT_WEATHER, "getVilageFcst": forecast_json()}
 
     body, cache = call(index.get_weather, campus="SEOUL")
 
@@ -289,6 +343,19 @@ def test_weather_failure_is_not_cached(net, current, forecast, status):
 
     assert cache == NO_STORE
     assert body["status"] == status
+
+
+def test_weather_with_blank_temperature_is_not_cached(net):
+    net.routes = {
+        "getUltraSrtNcst": weather_json([{"category": "T1H", "obsrValue": ""}]),
+        "getVilageFcst": forecast_json(),
+    }
+
+    body, cache = call(index.get_weather, campus="SEOUL")
+
+    assert cache == NO_STORE
+    assert body["status"] == "success"
+    assert body["data"]["temp"] == ""
 
 
 # ===============================================================================
