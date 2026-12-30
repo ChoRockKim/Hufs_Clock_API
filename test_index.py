@@ -194,7 +194,12 @@ def test_data_success_is_cached_and_keeps_shape(school, endpoint, meal_url):
     body, cache = call(endpoint)
 
     assert cache == DATA_CACHE
-    assert list(body) == ["schedule", "notices", "meals", "timestamp"]
+    if endpoint is index.get_all_data:
+        assert list(body) == ["schedule", "notices", "meals", "faculty_meals", "timestamp"]
+        assert body["faculty_meals"] == []
+    else:
+        assert list(body) == ["schedule", "notices", "meals", "timestamp"]
+        assert "faculty_meals" not in body
     assert body["schedule"] == {"first_start": "03.02", "first_end": "06.21"}
     assert body["notices"] == [
         {"date": "2026.12.30", "title": "공지", "link": "https://www.hufs.ac.kr/n/1"}] * 2
@@ -202,7 +207,7 @@ def test_data_success_is_cached_and_keeps_shape(school, endpoint, meal_url):
         "time": "중식",
         "menus": [{"name": "김치알밥", "price": "4,000원"}, *([EMPTY_MENU] * 5)],
     }]
-    assert school.count(meal_url) == 1
+    assert school.count(meal_url) == (2 if endpoint is index.get_all_data else 1)
 
 
 @both_campuses
@@ -254,8 +259,8 @@ def test_legitimately_empty_meals_are_cached(school, endpoint, meal_url):
 
 
 def test_pages_are_fetched_concurrently(school):
-    # 네 요청이 모두 도착해야 풀리는 벽. 차례로 받으면 시간 초과로 실패한다.
-    school.before_answer = threading.Barrier(4, timeout=5).wait
+    # 다섯 요청(학사일정·공지 2종·학식·교수회관)이 모두 도착해야 풀리는 벽. 차례로 받으면 시간 초과로 실패한다.
+    school.before_answer = threading.Barrier(5, timeout=5).wait
 
     _, cache = call(index.get_all_data)
 
@@ -1294,8 +1299,11 @@ def route_meals(school, rows_provider):
     return school
 
 
-def get_meal_requests(school, meal_url):
-    return [req for req in school.requests if meal_url in req["url"]]
+def get_meal_requests(school, meal_url, caf_id=None):
+    return [
+        req for req in school.requests
+        if meal_url in req["url"] and (caf_id is None or (req["data"] or {}).get("selCafId") == caf_id)
+    ]
 
 
 # -------------------------------------------------------------------------------
@@ -1324,7 +1332,7 @@ def test_m1_normal_week_six_days_and_single_request(school, set_now, endpoint, m
     body, cache = call(endpoint)
 
     assert cache == DATA_CACHE
-    reqs = get_meal_requests(school, meal_url)
+    reqs = get_meal_requests(school, meal_url, caf_id)
     assert len(reqs) == 1
     assert reqs[0]["data"] == {
         "selCafId": caf_id,
@@ -1529,7 +1537,7 @@ def test_m2_year_end_week_identical_every_day_and_new_year_at_index_4(
             assert pick_by_extension(body["meals"][0], target) == expected_meals[0]["menus"][day_offset]
             assert pick_by_extension(body["meals"][1], target) == expected_meals[1]["menus"][day_offset]
 
-        reqs = get_meal_requests(school, meal_url)
+        reqs = get_meal_requests(school, meal_url, caf_id)
         assert len(reqs) == 2
         sent_payloads = sorted(
             (req["data"] for req in reqs),
@@ -1566,7 +1574,8 @@ def test_m2_cross_month_requests_run_concurrently(school, set_now, endpoint, mea
     barrier = threading.Barrier(2, timeout=5)
 
     def concurrent_rows(y, m, dates, data):
-        barrier.wait()
+        if data.get("selCafId") == caf_id:
+            barrier.wait()
         return [("중식", {date(2027, 1, 1): ("신정", "")})]
 
     route_meals(school, concurrent_rows)
@@ -1591,7 +1600,7 @@ def test_m2_cross_month_requests_run_concurrently(school, set_now, endpoint, mea
     ),
     pytest.param(
         (date(2027, 1, 31), date(2027, 2, 2)),
-        [(2027, "01", 31, 31), (2027, "02", 1, 6)],
+        [(2027, "02", 1, 6)],
         date(2027, 2, 1),
         id="sunday-only-prev-month-jan-feb",
     ),
@@ -1636,8 +1645,8 @@ def test_m3_other_cross_month_boundaries(
             target = week_monday + timedelta(days=i)
             assert pick_by_extension(body["meals"][0], target) == expected_menus[i]
 
-        reqs = get_meal_requests(school, meal_url)
-        assert len(reqs) == 2
+        reqs = get_meal_requests(school, meal_url, caf_id)
+        assert len(reqs) == len(expected_segments)
         sent_segments = sorted(
             (req["data"]["selYear"], req["data"]["selMonth"], req["data"]["selWeekFirstDay"], req["data"]["selWeekLastDay"])
             for req in reqs
@@ -1896,7 +1905,7 @@ def test_m8_kst_saturday_to_sunday_rollover_changes_week(
     set_now(datetime(2026, 12, 26, 14, 59, 59, tzinfo=timezone.utc))
     before_body, before_cache = call(endpoint)
     assert before_cache == DATA_CACHE
-    before_reqs = get_meal_requests(school, meal_url)
+    before_reqs = get_meal_requests(school, meal_url, caf_id)
     assert len(before_reqs) == 1
     assert before_reqs[0]["data"] == {
         "selCafId": caf_id,
@@ -1914,7 +1923,7 @@ def test_m8_kst_saturday_to_sunday_rollover_changes_week(
     set_now(datetime(2026, 12, 26, 15, 0, 0, tzinfo=timezone.utc))
     after_body, after_cache = call(endpoint)
     assert after_cache == DATA_CACHE
-    after_reqs = get_meal_requests(school, meal_url)
+    after_reqs = get_meal_requests(school, meal_url, caf_id)
     assert len(after_reqs) == 2
     sent_segments = sorted(
         (req["data"]["selYear"], req["data"]["selMonth"], req["data"]["selWeekFirstDay"], req["data"]["selWeekLastDay"], req["data"]["selDate"])
@@ -1926,3 +1935,229 @@ def test_m8_kst_saturday_to_sunday_rollover_changes_week(
     ]
     assert pick_by_extension(after_body["meals"][0], date(2026, 12, 28)) == {"name": "새주월요메뉴", "price": "4,500원"}
     assert pick_by_extension(after_body["meals"][0], date(2027, 1, 1)) == {"name": "신정", "price": ""}
+
+
+# ===============================================================================
+# 학식 보완 4가지 + 교수회관 석식 단위 테스트
+# ===============================================================================
+
+@both_campuses_meals
+def test_duplicate_meal_names_in_single_table_kept_in_order(school, set_now, endpoint, meal_url, caf_id):
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+    route_meals(
+        school,
+        lambda y, m, dates, data: [
+            ("중식", {date(2026, 12, 21): ("앞줄김치찌개", "4,500원")}),
+            ("석식", {date(2026, 12, 21): ("석식제육", "5,000원")}),
+            ("중식", {date(2026, 12, 21): ("뒷줄돈까스", "5,500원")}),
+        ],
+    )
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert [m["time"] for m in body["meals"]] == ["중식", "석식", "중식"]
+    assert body["meals"][0]["menus"][0] == {"name": "앞줄김치찌개", "price": "4,500원"}
+    assert body["meals"][1]["menus"][0] == {"name": "석식제육", "price": "5,000원"}
+    assert body["meals"][2]["menus"][0] == {"name": "뒷줄돈까스", "price": "5,500원"}
+
+
+@both_campuses_meals
+def test_duplicate_meal_names_across_months_matched_by_occurrence(school, set_now, endpoint, meal_url, caf_id):
+    set_now(datetime(2026, 12, 30, 12, 0, tzinfo=KST))
+
+    def provider(y, m, dates, data):
+        if (y, m) == (2026, 12):
+            return [
+                ("중식", {date(2026, 12, 28): ("12월앞줄", "4,500원")}),
+                ("중식", {date(2026, 12, 28): ("12월뒷줄", "5,500원")}),
+            ]
+        return [
+            ("중식", {date(2027, 1, 1): ("1월앞줄", "4,500원")}),
+            ("중식", {date(2027, 1, 1): ("1월뒷줄", "5,500원")}),
+        ]
+
+    route_meals(school, provider)
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert [m["time"] for m in body["meals"]] == ["중식", "중식"]
+    assert body["meals"][0]["menus"][0] == {"name": "12월앞줄", "price": "4,500원"}
+    assert body["meals"][0]["menus"][4] == {"name": "1월앞줄", "price": "4,500원"}
+    assert body["meals"][1]["menus"][0] == {"name": "12월뒷줄", "price": "5,500원"}
+    assert body["meals"][1]["menus"][4] == {"name": "1월뒷줄", "price": "5,500원"}
+
+
+@both_campuses_meals
+@pytest.mark.parametrize("span_kind", [
+    pytest.param("td_colspan", id="td-colspan-2"),
+    pytest.param("td_rowspan", id="td-rowspan-2"),
+    pytest.param("th_rowspan", id="body-th-rowspan-2"),
+    pytest.param("header_colspan", id="header-th-colspan-2"),
+    pytest.param("missing_th", id="row-without-th"),
+    pytest.param("blank_th", id="row-with-blank-th"),
+])
+def test_merged_cells_or_missing_th_fail_and_do_not_cache(
+    school, set_now, endpoint, meal_url, caf_id, span_kind
+):
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+
+    def provider(y, m, dates, data):
+        header_cols = "".join(
+            f'<th scope="col"><span class="date" id="date_{d.isoformat()}">{d.strftime("%m/%d")}</span></th>'
+            for d in dates
+        )
+        tds = "".join('<td class="no-menu">등록된 메뉴가<br>없습니다.</td>' for _ in dates)
+        if span_kind == "td_colspan":
+            bad_tds = '<td colspan="2" class="no-menu">등록된 메뉴가<br>없습니다.</td>' + "".join(
+                '<td class="no-menu">등록된 메뉴가<br>없습니다.</td>' for _ in dates[1:]
+            )
+            return f"<table><thead><tr><th>요일/메뉴</th>{header_cols}</tr></thead><tbody><tr><th>중식</th>{bad_tds}</tr></tbody></table>"
+        if span_kind == "td_rowspan":
+            bad_tds = '<td rowspan="2" class="no-menu">등록된 메뉴가<br>없습니다.</td>' + "".join(
+                '<td class="no-menu">등록된 메뉴가<br>없습니다.</td>' for _ in dates[1:]
+            )
+            return f"<table><thead><tr><th>요일/메뉴</th>{header_cols}</tr></thead><tbody><tr><th>중식</th>{bad_tds}</tr></tbody></table>"
+        if span_kind == "th_rowspan":
+            return f'<table><thead><tr><th>요일/메뉴</th>{header_cols}</tr></thead><tbody><tr><th rowspan="2">중식</th>{tds}</tr></tbody></table>'
+        if span_kind == "header_colspan":
+            return f'<table><thead><tr><th colspan="2">요일/메뉴</th>{header_cols}</tr></thead><tbody><tr><th>중식</th>{tds}</tr></tbody></table>'
+        if span_kind == "missing_th":
+            return f"<table><thead><tr><th>요일/메뉴</th>{header_cols}</tr></thead><tbody><tr><th>중식</th>{tds}</tr><tr>{tds}</tr></tbody></table>"
+        if span_kind == "blank_th":
+            return f"<table><thead><tr><th>요일/메뉴</th>{header_cols}</tr></thead><tbody><tr><th>중식</th>{tds}</tr><tr><th>   </th>{tds}</tr></tbody></table>"
+        raise ValueError(span_kind)
+
+    route_meals(school, provider)
+
+    body, cache = call(endpoint)
+
+    assert cache == NO_STORE
+    assert body["meals"] == []
+
+
+@both_campuses_meals
+def test_colspan_and_rowspan_one_are_allowed(school, set_now, endpoint, meal_url, caf_id):
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+
+    def provider(y, m, dates, data):
+        header_cols = "".join(
+            f'<th scope="col" colspan="1"><span class="date" id="date_{d.isoformat()}">{d.strftime("%m/%d")}</span></th>'
+            for d in dates
+        )
+        tds = "".join(
+            '<td colspan="1" rowspan="1" class="menu"><ul><li><strong class="point">김치알밥</strong></li></ul><p class="pay">4,500원</p></td>'
+            if d == date(2026, 12, 21)
+            else '<td colspan="1" rowspan="1" class="no-menu">등록된 메뉴가<br>없습니다.</td>'
+            for d in dates
+        )
+        return f'<table><thead><tr><th rowspan="1">요일/메뉴</th>{header_cols}</tr></thead><tbody><tr><th rowspan="1">중식</th>{tds}</tr></tbody></table>'
+
+    route_meals(school, provider)
+
+    body, cache = call(endpoint)
+
+    assert cache == DATA_CACHE
+    assert body["meals"][0]["menus"][0] == {"name": "김치알밥", "price": "4,500원"}
+
+
+def test_faculty_meals_dinner_only_and_isolation(school, set_now):
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+
+    def provider(y, m, dates, data):
+        if data.get("selCafId") == "h102":
+            return [
+                ("중식(11:00~13:30)", {date(2026, 12, 21): ("교수중식", "7,000원")}),
+                ("석식(17:00~18:30)", {date(2026, 12, 23): ("치즈포크커틀릿(돈정육:국내산)", "6,500원")}),
+            ]
+        return [("중식", {date(2026, 12, 21): ("학식김치알밥", "4,500원")})]
+
+    route_meals(school, provider)
+
+    body, cache = call(index.get_all_data)
+
+    assert cache == DATA_CACHE
+    assert body["meals"] == [{
+        "time": "중식",
+        "menus": [{"name": "학식김치알밥", "price": "4,500원"}, *([EMPTY_MENU] * 5)],
+    }]
+    assert body["faculty_meals"] == [{
+        "time": "석식(17:00~18:30)",
+        "menus": [
+            EMPTY_MENU,
+            EMPTY_MENU,
+            {"name": "치즈포크커틀릿(돈정육:국내산)", "price": "6,500원"},
+            EMPTY_MENU,
+            EMPTY_MENU,
+            EMPTY_MENU,
+        ],
+    }]
+
+
+@pytest.mark.parametrize("h102_response", [
+    pytest.param(requests.ConnectionError("연결 실패"), id="conn-error"),
+    pytest.param(requests.Timeout("느림"), id="timeout"),
+    pytest.param(fake_response("오류", 500), id="http500"),
+    pytest.param(MAINTENANCE_HTML, id="maintenance"),
+    pytest.param([("중식(11:00~13:30)", {date(2026, 12, 21): ("교수중식", "7,000원")})], id="no-dinner-row"),
+    pytest.param([("중식(11:00~13:30)", {}), ("석식(17:00~18:30)", {})], id="all-empty-dinner"),
+])
+def test_faculty_meals_failure_or_empty_does_not_affect_rest(school, set_now, h102_response):
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+
+    def provider(y, m, dates, data):
+        if data.get("selCafId") == "h102":
+            return h102_response
+        return [("중식", {date(2026, 12, 21): ("학식김치알밥", "4,500원")})]
+
+    route_meals(school, provider)
+
+    body, cache = call(index.get_all_data)
+
+    assert cache == DATA_CACHE
+    assert body["faculty_meals"] == []
+    assert body["meals"] == [{
+        "time": "중식",
+        "menus": [{"name": "학식김치알밥", "price": "4,500원"}, *([EMPTY_MENU] * 5)],
+    }]
+    assert body["schedule"] == {"first_start": "03.02", "first_end": "06.21"}
+    assert len(body["notices"]) == 2
+
+
+def test_student_meals_failure_keeps_faculty_meals_and_sets_no_store(school, set_now):
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+
+    def provider(y, m, dates, data):
+        if data.get("selCafId") == "h101":
+            return fake_response("오류", 500)
+        return [("석식(17:00~18:30)", {date(2026, 12, 23): ("치즈포크커틀릿", "6,500원")})]
+
+    route_meals(school, provider)
+
+    body, cache = call(index.get_all_data)
+
+    assert cache == NO_STORE
+    assert body["meals"] == []
+    assert body["faculty_meals"] == [{
+        "time": "석식(17:00~18:30)",
+        "menus": [
+            EMPTY_MENU,
+            EMPTY_MENU,
+            {"name": "치즈포크커틀릿", "price": "6,500원"},
+            EMPTY_MENU,
+            EMPTY_MENU,
+            EMPTY_MENU,
+        ],
+    }]
+
+
+def test_global_data_has_no_faculty_meals_and_never_requests_h102(school, set_now):
+    set_now(datetime(2026, 12, 23, 12, 30, tzinfo=KST))
+    route_meals(school, lambda y, m, dates, data: [("중식", {date(2026, 12, 21): ("글로벌메뉴", "5,000원")})])
+
+    body, cache = call(index.get_global_data)
+
+    assert cache == DATA_CACHE
+    assert "faculty_meals" not in body
+    assert all((req["data"] or {}).get("selCafId") != "h102" for req in school.requests)
